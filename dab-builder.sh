@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  dab-builder - turn existing Databricks jobs + Genie spaces into a
-#  Declarative Automation Bundle (DAB), with prod settings and an ADO pipeline.
+#  Declarative Automation Bundle (DAB) with prod settings, ready to push to your repo.
 #  Runs locally; needs: databricks CLI (>= 0.25x), python3 + PyYAML, git (optional)
 # =============================================================================
 set -o pipefail
@@ -15,10 +15,12 @@ while [ $# -gt 0 ]; do case "$1" in
   --yes) YES=1;; --no-bind) NOBIND=1;; --no-upload) NOUPLOAD=1;;
   --profile) F_PROFILE="$2"; shift;; --bundle-dir) F_DIR="$2"; shift;; --bundle-name) F_NAME="$2"; shift;;
   --jobs) F_JOBS="$2"; shift;; --genie) F_GENIE="$2"; shift;; --prod-profile) F_PROD="$2"; shift;;
-  --mode) F_MODE="$2"; shift;;   # new | existing | refresh-genie
-  -h|--help) sed -n '2,8p' "$0"; echo "flags: --profile P --mode new|existing|refresh-genie --bundle-dir D --bundle-name N --jobs id,id --genie id,id --prod-profile P --no-bind --no-upload --yes"; exit 0;;
+  --mode) F_MODE="$2"; shift;;   # new | existing | sync
+  -h|--help) sed -n '2,8p' "$0"; echo "flags: --profile P --mode new|existing|sync --bundle-dir D --bundle-name N --jobs id,id --genie id,id --prod-profile P --no-bind --no-upload --yes"; exit 0;;
   *) echo "unknown flag $1"; exit 1;; esac; shift; done
 [ -t 0 ] || YES=1
+TIMEOUT_MIN="${DAB_TIMEOUT_MIN:-300}"      # guardrails for prod job timeouts (seconds); override with env vars
+TIMEOUT_MAX="${DAB_TIMEOUT_MAX:-172800}"
 
 # ---------- look & feel ----------
 if [ -t 1 ]; then B=$'\033[1m'; D=$'\033[2m'; R=$'\033[0m'; C=$'\033[36m'; G=$'\033[32m'; Y=$'\033[33m'; RED=$'\033[31m'; M=$'\033[35m'; else B=; D=; R=; C=; G=; Y=; RED=; M=; fi
@@ -62,11 +64,12 @@ confirm() {  # confirm "question" y|n
 }
 
 # checkbox / radio picker (arrow keys, space, a = all, enter). Result indices in PICKED (space separated).
-PICKED=""
+PICKED=""; PRESEL=""
 pick() {  # pick multi|single "title" item1 item2 ...
   local kind="$1" title="$2"; shift 2
   local items=("$@") n=$# cur=0 top=0 h=12 i key rest sel=()
   for ((i=0;i<n;i++)); do sel[$i]=0; done
+  for i in $PRESEL; do sel[$i]=1; done; PRESEL=""      # pre-selected items (e.g. already in the bundle)
   if [ $n -eq 0 ]; then PICKED=""; return; fi
   if [ $YES -eq 1 ] || [ ! -t 0 ]; then PICKED=""; return; fi
   [ $n -lt $h ] && h=$n
@@ -126,13 +129,38 @@ ok "logged in as $ME · $DEV_HOST"
 
 # ---------- bundle: new / existing ----------
 step "Bundle"
-MODE="$F_MODE"
-if [ -z "$MODE" ]; then pick single "What do you want to do?" "Create a NEW bundle" "Add jobs / Genie spaces to an EXISTING bundle" "Refresh Genie spaces in an existing bundle (after editing them in dev)"; MODE=$(echo new existing refresh-genie | cut -d' ' -f$((PICKED+1))); fi
-info "Bundle folder can be local (your git clone) or a workspace path (/Workspace/... inside a Git folder)."
+MODE="$F_MODE"; [ "$MODE" = refresh-genie ] && MODE=sync
+if [ -z "$MODE" ]; then pick single "What do you want to do?" "Create a NEW bundle" "Update an EXISTING bundle  (update what's in it + add new jobs / Genie spaces)" "Sync an EXISTING bundle from dev  (refresh everything already in it, no questions)"; MODE=$(echo new existing sync | cut -d' ' -f$((PICKED+1))); fi
 if [ "$MODE" = new ]; then
-  ask BNAME "Bundle name" "${F_NAME:-finops-control-tower}"
-  ask BDIR "Folder for the bundle" "${F_DIR:-./$BNAME}"
+  while :; do
+    ask BNAME "Bundle name (letters, numbers, - or _)" "${F_NAME:-my-bundle}"
+    echo "$BNAME" | grep -qE '^[A-Za-z0-9_-]+$' && break
+    fail "'$BNAME' is not a valid bundle name - use e.g. my-bundle or sales_pipelines (the folder/path is the next question)"
+    [ $YES -eq 1 ] && die "invalid bundle name"
+  done
+  if [ -n "$F_DIR" ]; then BDIR="$F_DIR"
+  else
+    pick single "Where should the bundle live?" "In a workspace Git folder (then Commit & Push from the workspace)" "In a local folder on this machine (e.g. your git clone)"
+    if [ "$PICKED" = 0 ]; then
+      python3 - "$PROFILE" "$ME" >"$LOG.repos" 2>>"$LOG" <<'PYEOF'
+import json,subprocess,sys
+prof,me=sys.argv[1:3]
+items=json.loads(subprocess.run(["databricks","workspace","list",f"/Workspace/Users/{me}","-p",prof,"-o","json"],capture_output=True,text=True).stdout or "[]")
+for o in items:
+    if o.get("object_type")!="DIRECTORY" or o["path"].rsplit("/",1)[-1].startswith("."): continue
+    r=subprocess.run(["databricks","repos","get",str(o["object_id"]),"-p",prof,"-o","json"],capture_output=True,text=True)
+    if r.returncode==0: print(f"{o['path']}\t{json.loads(r.stdout).get('url','')}")
+PYEOF
+      RP=(); RL=(); while IFS=$'\t' read -r path url; do RP+=("$path"); RL+=("$(basename "$path")  ${D}$url${R}"); done <"$LOG.repos"
+      [ ${#RP[@]} -eq 0 ] && die "no Git folders found under /Workspace/Users/$ME - create one (Workspace > Create > Git folder) or choose a local folder"
+      pick single "Git folder" "${RL[@]}"
+      BDIR="${RP[$PICKED]}/$BNAME"; ok "bundle will be created at $BDIR"
+    else
+      ask BDIR "Local folder for the bundle" "./$BNAME"
+    fi
+  fi
 else
+  info "Existing bundle: a local path, or a workspace path like /Workspace/Users/$ME/<git-folder>/<bundle>"
   ask BDIR "Path to the existing bundle folder" "${F_DIR:-.}"
 fi
 BDIR="${BDIR%/}"; WS_BDIR=""; WS_PARENT=""
@@ -152,17 +180,52 @@ BDIR="$(cd "$BDIR" && pwd)"
 py init_bundle "{\"bundle_dir\":\"$BDIR\",\"bundle_name\":\"$BNAME\",\"dev_host\":\"$DEV_HOST\"}" >>"$LOG" 2>&1 || die "could not write databricks.yml"
 ok "bundle '$BNAME' at $BDIR"
 
+# what the existing bundle already contains (resources + linked ids + variables)
+EJK=(); EJI=(); EJN=(); EGK=(); EGI=(); EGT=(); DECLARED=" "; : >"$LOG.devvars"; : >"$LOG.prodvars"
+if [ "$MODE" != new ]; then
+  py inventory "{\"bundle_dir\":\"$BDIR\",\"profile\":\"$PROFILE\"}" >"$LOG.inv" 2>>"$LOG" || echo '{}' >"$LOG.inv"
+  while IFS=$'\t' read -r t k id nm; do
+    case "$t" in J) EJK+=("$k"); EJI+=("$id"); EJN+=("$nm");; G) EGK+=("$k"); EGI+=("$id"); EGT+=("$nm");; esac
+  done < <(python3 -c "
+import json;d=json.load(open('$LOG.inv'))
+[print('J',k,v['id'] or '-',v['name'],sep='\t') for k,v in d.get('jobs',{}).items()]
+[print('G',k,v['id'] or '-',v['title'],sep='\t') for k,v in d.get('genie',{}).items()]")
+  DECLARED=" $(python3 -c "import json;print(' '.join(json.load(open('$LOG.inv')).get('declared',[])))") "
+  python3 -c "import json;[print(f'{k}\t{v}') for k,v in json.load(open('$LOG.inv')).get('dev_vars',{}).items()]" >"$LOG.devvars"
+  python3 -c "import json;[print(f'{k}\t{v}') for k,v in json.load(open('$LOG.inv')).get('prod_vars',{}).items()]" >"$LOG.prodvars"
+  info "already in the bundle: ${#EJK[@]} job(s), ${#EGK[@]} Genie space(s)"
+fi
+devvar()  { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$LOG.devvars"; }
+prodvar() { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$LOG.prodvars"; }
+
 JOB_KEYS=(); JOB_IDS=(); GENIE_KEYS=(); GENIE_IDS=()
 # ---------- pick jobs ----------
-if [ "$MODE" != refresh-genie ]; then
+JOB_NEW=(); GENIE_NEW=()
+if true; then
   step "Pick jobs"
   databricks jobs list -p "$PROFILE" -o json >"$LOG.jobs" 2>>"$LOG" || die "cannot list jobs"
   JN=(); JI=()
   while IFS=$'\t' read -r id name; do JI+=("$id"); JN+=("$name"); done < <(python3 -c "import json;[print(f\"{j['job_id']}\t{j['settings']['name']}\") for j in sorted(json.load(open('$LOG.jobs')),key=lambda j:j['settings']['name'])]")
+  # match workspace jobs to what the bundle already has (by linked id, else by name)
+  JEK=(); JLBL=(); EXIST_IDX=""
+  for i in "${!JI[@]}"; do
+    ek=""; for e in "${!EJK[@]}"; do
+      if [ "${EJI[$e]}" = "${JI[$i]}" ] || { [ "${EJI[$e]}" = "-" ] && [ "$(slug "${EJN[$e]}")" = "$(slug "${JN[$i]}")" ]; }; then ek="${EJK[$e]}"; fi
+    done
+    JEK[$i]="$ek"
+    if [ -n "$ek" ]; then JLBL+=("↻ ${JN[$i]}  ${D}(in bundle · update)${R}"); EXIST_IDX="$EXIST_IDX $i"; else JLBL+=("+ ${JN[$i]}  ${D}(add)${R}"); fi
+  done
+  for e in "${!EJK[@]}"; do f=0; for i in "${!JI[@]}"; do [ "${JEK[$i]}" = "${EJK[$e]}" ] && f=1; done; [ $f = 0 ] && warn "bundle job '${EJK[$e]}' not found in this workspace - left unchanged"; done
   if [ -n "$F_JOBS" ]; then PICKED=""; for want in ${F_JOBS//,/ }; do for i in "${!JI[@]}"; do [ "${JI[$i]}" = "$want" ] && PICKED="$PICKED $i"; done; done
-  else pick multi "Jobs to bundle (${#JN[@]} found)" "${JN[@]}"; fi
-  for i in $PICKED; do JOB_IDS+=("${JI[$i]}"); JOB_KEYS+=("$(slug "${JN[$i]}")"); done
-  [ ${#JOB_IDS[@]} -gt 0 ] && ok "${#JOB_IDS[@]} job(s): ${JOB_KEYS[*]}" || info "no jobs selected"
+  elif [ "$MODE" = sync ]; then PICKED="$EXIST_IDX"
+  elif [ $YES -eq 1 ]; then PICKED="$EXIST_IDX"
+  else PRESEL="$EXIST_IDX"; pick multi "Jobs  (↻ = already in the bundle, pre-selected · + = add to the bundle)" "${JLBL[@]}"; fi
+  for i in $PICKED; do
+    JOB_IDS+=("${JI[$i]}")
+    if [ -n "${JEK[$i]}" ]; then JOB_KEYS+=("${JEK[$i]}"); JOB_NEW+=(0); else JOB_KEYS+=("$(slug "${JN[$i]}")"); JOB_NEW+=(1); fi
+  done
+  NU=0; NA=0; for x in "${JOB_NEW[@]}"; do [ "$x" = 1 ] && NA=$((NA+1)) || NU=$((NU+1)); done
+  [ ${#JOB_IDS[@]} -gt 0 ] && ok "jobs: $NU to update, $NA to add  (${JOB_KEYS[*]})" || info "no jobs selected"
 fi
 # ---------- pick Genie spaces ----------
 step "Pick Genie spaces"
@@ -177,10 +240,24 @@ for s in sorted(spaces,key=lambda s:s.get("title","")): print(f"{s['space_id']}\
 EOF
 GN=(); GI=()
 while IFS=$'\t' read -r id title; do GI+=("$id"); GN+=("$title"); done <"$LOG.genie"
+GEK=(); GLBL=(); EXIST_IDX=""
+for i in "${!GI[@]}"; do
+  ek=""; for e in "${!EGK[@]}"; do
+    if [ "${EGI[$e]}" = "${GI[$i]}" ] || { [ "${EGI[$e]}" = "-" ] && [ "${EGT[$e]}" = "${GN[$i]}" ]; }; then ek="${EGK[$e]}"; fi
+  done
+  GEK[$i]="$ek"
+  if [ -n "$ek" ]; then GLBL+=("↻ ${GN[$i]}  ${D}(in bundle · update)${R}"); EXIST_IDX="$EXIST_IDX $i"; else GLBL+=("+ ${GN[$i]}  ${D}(add)${R}"); fi
+done
+for e in "${!EGK[@]}"; do f=0; for i in "${!GI[@]}"; do [ "${GEK[$i]}" = "${EGK[$e]}" ] && f=1; done; [ $f = 0 ] && warn "bundle Genie space '${EGK[$e]}' not found in this workspace - left unchanged"; done
 if [ -n "$F_GENIE" ]; then PICKED=""; for want in ${F_GENIE//,/ }; do for i in "${!GI[@]}"; do [ "${GI[$i]}" = "$want" ] && PICKED="$PICKED $i"; done; done
-else pick multi "Genie spaces to bundle (${#GN[@]} found)" "${GN[@]}"; fi
-for i in $PICKED; do GENIE_IDS+=("${GI[$i]}"); GENIE_KEYS+=("genie_$(slug "${GN[$i]}" | cut -c1-40 | sed -E 's/_+$//')"); done
-[ ${#GENIE_IDS[@]} -gt 0 ] && ok "${#GENIE_IDS[@]} Genie space(s)" || info "no Genie spaces selected"
+elif [ "$MODE" = sync ] || [ $YES -eq 1 ]; then PICKED="$EXIST_IDX"
+else PRESEL="$EXIST_IDX"; pick multi "Genie spaces  (↻ = already in the bundle, pre-selected · + = add to the bundle)" "${GLBL[@]}"; fi
+for i in $PICKED; do
+  GENIE_IDS+=("${GI[$i]}")
+  if [ -n "${GEK[$i]}" ]; then GENIE_KEYS+=("${GEK[$i]}"); GENIE_NEW+=(0); else GENIE_KEYS+=("genie_$(slug "${GN[$i]}" | cut -c1-40 | sed -E 's/_+$//')"); GENIE_NEW+=(1); fi
+done
+NU=0; NA=0; for x in "${GENIE_NEW[@]}"; do [ "$x" = 1 ] && NA=$((NA+1)) || NU=$((NU+1)); done
+[ ${#GENIE_IDS[@]} -gt 0 ] && ok "Genie spaces: $NU to update, $NA to add" || info "no Genie spaces selected"
 [ ${#JOB_IDS[@]} -eq 0 ] && [ ${#GENIE_IDS[@]} -eq 0 ] && die "nothing selected"
 
 # ---------- generate ----------
@@ -201,51 +278,113 @@ done
 
 # ---------- variables ----------
 if [ ${#JOB_KEYS[@]} -gt 0 ]; then
-  step "Per-environment variables"
+  [ "$MODE" = sync ] || step "Per-environment variables"
   KEYS_JSON=$(printf '"%s",' "${JOB_KEYS[@]}"); KEYS_JSON="[${KEYS_JSON%,}]"
   py list_params "{\"bundle_dir\":\"$BDIR\",\"keys\":$KEYS_JSON}" >"$LOG.params" 2>>"$LOG"
   PN=(); PV=(); while IFS=$'\t' read -r k v; do PN+=("$k"); PV+=("$v"); done < <(python3 -c "import json;[print(f'{k}\t{v}') for k,v in json.load(open('$LOG.params')).items()]")
-  LABELS=(); for i in "${!PN[@]}"; do LABELS+=("${PN[$i]}  ${D}(dev = ${PV[$i]})${R}"); done
-  if [ $YES -eq 1 ]; then PICKED=""; for i in "${!PN[@]}"; do PICKED="$PICKED $i"; done
-  else info "Job parameters whose value should differ in prod become bundle variables (\${var.name})."; pick multi "Make these parameters per-environment" "${LABELS[@]}"; fi
+  LABELS=(); ALREADY=""
+  for i in "${!PN[@]}"; do
+    dv="$(devvar "${PN[$i]}")"; [ -n "$dv" ] && PV[$i]="$dv"        # keep the bundle's current dev value
+    case "$DECLARED" in *" ${PN[$i]} "*) ALREADY="$ALREADY $i"; LABELS+=("${PN[$i]}  ${D}(already a variable · dev = ${PV[$i]})${R}");; *) LABELS+=("${PN[$i]}  ${D}(dev = ${PV[$i]})${R}");; esac
+  done
+  if [ "$MODE" = sync ]; then PICKED="$ALREADY"
+  elif [ $YES -eq 1 ]; then PICKED=""; for i in "${!PN[@]}"; do PICKED="$PICKED $i"; done
+  else info "Job parameters whose value should differ in prod become bundle variables (\${var.name})."; PRESEL="$ALREADY"; pick multi "Make these parameters per-environment" "${LABELS[@]}"; fi
   SELJSON=""; VAR_NAMES=(); VAR_DEV=()
   for i in $PICKED; do SELJSON="$SELJSON\"${PN[$i]}\":\"${PV[$i]}\","; VAR_NAMES+=("${PN[$i]}"); VAR_DEV+=("${PV[$i]}"); done
   if [ -n "$SELJSON" ]; then py variablize "{\"bundle_dir\":\"$BDIR\",\"keys\":$KEYS_JSON,\"params\":{${SELJSON%,}}}" >>"$LOG" 2>&1 && ok "variables: ${VAR_NAMES[*]}"; fi
 fi
 if [ ${#GENIE_IDS[@]} -gt 0 ]; then
   CATS=$(cat resources/*.yml src/genie/* 2>/dev/null | grep -oE '"identifier": *"[^".]+\.' | sed -E 's/.*"([^".]+)\.$/\1/' | sort -u | tr '\n' ' ')
-  CMAP=""
-  info "Genie spaces use catalogs: ${CATS:-none}"
-  if confirm "Do prod catalogs have DIFFERENT names than dev?" n; then
-    for c in $CATS; do ask PC "  prod catalog for '$c'" "${c}_prod"; CMAP="$CMAP\"$c\":\"$PC\","; done
+  CMAP=""; NEWCATS=""
+  for c in $CATS; do
+    vn="$(slug "$c")_catalog"
+    case "$DECLARED" in *" $vn "*) pv="$(prodvar "$vn")"; CMAP="$CMAP\"$c\":\"${pv:-$c}\",";; *) NEWCATS="$NEWCATS $c";; esac
+  done
+  [ -n "$CMAP" ] && info "reusing catalog mapping for: $(echo "$CMAP" | grep -oE '"[^"]+":' | tr -d '":' | tr '\n' ' ')"
+  if [ -n "$NEWCATS" ] && [ "$MODE" != sync ]; then
+    info "Genie spaces use catalogs: ${NEWCATS# }"
+    if confirm "Do prod catalogs have DIFFERENT names than dev?" n; then
+      for c in $NEWCATS; do ask PC "  prod catalog for '$c'" "${c}_prod"; CMAP="$CMAP\"$c\":\"$PC\","; done
+    fi
   fi
   DEVWH=$(grep -h -E '^\s*warehouse_id:' resources/*.yml 2>/dev/null | head -1 | awk '{print $2}' | tr -d '"')
   py genie_inline "{\"bundle_dir\":\"$BDIR\",\"catalog_map\":{${CMAP%,}},\"dev_warehouse\":\"$DEVWH\"}" >>"$LOG" 2>&1 && rm -rf src/genie && ok "Genie spaces parameterized (warehouse${CMAP:+, catalogs})"
 fi
 
 # ---------- prod wizard ----------
+if [ "$MODE" = sync ]; then
+  info "sync: prod settings (targets/prod.yml) kept as they are"
+  PPROF="$F_PROD"
+  if [ -z "$PPROF" ]; then PH=$(python3 -c "import yaml;print(yaml.safe_load(open('$BDIR/targets/prod.yml'))['targets']['prod']['workspace']['host'])" 2>/dev/null)
+    for pr in "${PROFILES[@]}"; do [ "$(databricks auth describe -p "$pr" 2>/dev/null | awk '/^Host:/{print $2}')" = "$PH" ] && databricks current-user me -p "$pr" >/dev/null 2>&1 && { PPROF="$pr"; break; }; done; fi
+else
 step "Prod settings  (targets/prod.yml)"
 KV="$LOG.kv"; : >"$KV"
-PPROF="$F_PROD"
-if [ -z "$PPROF" ]; then pick single "Prod workspace" "${PROFILES[@]}" "enter a URL"; [ "$PICKED" = "${#PROFILES[@]}" ] && ask PHOST "Prod workspace URL" "https://adb-xxxx.azuredatabricks.net" || PPROF="${PROFILES[$PICKED]}"; fi
-[ -n "$PPROF" ] && PHOST=$(databricks auth describe -p "$PPROF" 2>/dev/null | awk '/^Host:/{print $2}')
+PPROF="$F_PROD"; PHOST=""
+while [ -z "$PHOST" ]; do
+  if [ -z "$PPROF" ]; then pick single "Prod workspace" "${PROFILES[@]}" "enter a URL"; [ "$PICKED" = "${#PROFILES[@]}" ] && ask PHOST "Prod workspace URL" "https://adb-xxxx.azuredatabricks.net" || PPROF="${PROFILES[$PICKED]}"; fi
+  if [ -n "$PPROF" ]; then
+    if databricks current-user me -p "$PPROF" >/dev/null 2>>"$LOG"; then
+      PHOST=$(databricks auth describe -p "$PPROF" 2>/dev/null | awk '/^Host:/{print $2}')
+    else
+      fail "profile '$PPROF' cannot log in (deleted workspace or expired login) - pick another"; PPROF=""
+      [ $YES -eq 1 ] && die "no working prod profile"
+    fi
+  fi
+done
+[ "$PHOST" = "$DEV_HOST" ] && warn "prod host is the same workspace as dev"
 echo "host=$PHOST" >>"$KV"; ok "prod host: $PHOST"
 ask SP "Run prod jobs as service principal (application id, blank = deployer)" ""
 [ -n "$SP" ] && echo "run_as_sp=$SP" >>"$KV"
 echo "owner=$ME" >>"$KV"
-info "Tags for every prod resource (key=value, empty line to finish)"
-if [ $YES -eq 1 ]; then echo "tag.env=prod" >>"$KV"; else while :; do ask T "  tag" "$([ ! -s "$KV.t" ] && echo env=prod)"; [ -z "$T" ] && break; echo "tag.${T%%=*}=${T#*=}" >>"$KV"; echo x >>"$KV.t"; done; fi
-for i in "${!VAR_NAMES[@]}"; do ask V "  prod value for \${var.${VAR_NAMES[$i]}}" "${VAR_DEV[$i]}"; echo "var.${VAR_NAMES[$i]}=$V" >>"$KV"; done
+info "Tags added to every prod resource"
+if [ $YES -eq 1 ]; then echo "tag.env=prod" >>"$KV"
+else
+  NT=0
+  if confirm "  add tag env=prod ?" y; then echo "tag.env=prod" >>"$KV"; NT=1; ok "tag env=prod"; fi
+  while :; do
+    printf "  ${B}?${R}   tag #%s ${D}(key=value, press Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
+    [ -z "$T" ] && break
+    case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value (e.g. cost_center=FIN-OPS-001)"; continue;; esac
+    K="$(echo "${T%%=*}" | sed 's/^ *//;s/ *$//')"; V="$(echo "${T#*=}" | sed 's/^ *//;s/ *$//')"
+    echo "tag.$K=$V" >>"$KV"; NT=$((NT+1)); ok "tag $K=$V"
+  done
+  info "$NT tag(s) for prod"
+fi
+for i in "${!VAR_NAMES[@]}"; do pv="$(prodvar "${VAR_NAMES[$i]}")"; ask V "  prod value for \${var.${VAR_NAMES[$i]}}" "${pv:-${VAR_DEV[$i]}}"; echo "var.${VAR_NAMES[$i]}=$V" >>"$KV"; done
 if [ ${#GENIE_IDS[@]} -gt 0 ]; then
-  ask V "  prod SQL warehouse id for Genie (\${var.genie_warehouse_id})" "$DEVWH"; echo "var.genie_warehouse_id=$V" >>"$KV"
+  pv="$(prodvar genie_warehouse_id)"; ask V "  prod SQL warehouse id for Genie (\${var.genie_warehouse_id})" "${pv:-$DEVWH}"; echo "var.genie_warehouse_id=$V" >>"$KV"
   for kvp in ${CMAP//,/ }; do d=$(echo "$kvp" | cut -d'"' -f2); p=$(echo "$kvp" | cut -d'"' -f4); echo "var.$(slug "$d")_catalog=$p" >>"$KV"; done
 fi
 if [ ${#JOB_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
   pick multi "Jobs to customise for prod (schedule, compute, alerts)" "${JOB_KEYS[@]}"
   for i in $PICKED; do k="${JOB_KEYS[$i]}"; printf "\n  ${B}%s${R}\n" "$k"
-    ask X "  cron (Quartz, blank = no schedule)" "0 0 2 * * ?"; [ -n "$X" ] && { echo "job.$k.cron=$X" >>"$KV"; ask X "  timezone" "UTC"; echo "job.$k.tz=$X" >>"$KV"; }
-    ask X "  email on failure (blank = none)" "$ME"; [ -n "$X" ] && echo "job.$k.email=$X" >>"$KV"
-    ask X "  timeout seconds (blank = none)" ""; [ -n "$X" ] && echo "job.$k.timeout=$X" >>"$KV"
+    # schedule - always UTC (no timezone choice); people convert their local time into the cron
+    while :; do
+      ask X "  cron in UTC (Quartz: sec min hour day month weekday, e.g. 0 30 20 * * ? = 20:30 UTC; blank = no schedule)" "0 0 2 * * ?"
+      [ -z "$X" ] && break
+      nf=$(echo "$X" | awk '{print NF}'); [ "$nf" -ge 6 ] && [ "$nf" -le 7 ] && { echo "job.$k.cron=$X" >>"$KV"; echo "job.$k.tz=UTC" >>"$KV"; ok "schedule: $X (UTC)"; break; }
+      fail "a Quartz cron has 6 or 7 fields (got $nf), e.g. 0 0 2 * * ?"
+    done
+    # failure emails - any number, comma / space separated, each validated
+    while :; do
+      ask X "  email(s) on failure, comma-separated (blank = none)" "$ME"
+      [ -z "$X" ] && break
+      bad=""; for e in $(echo "$X" | tr ',;' '  '); do echo "$e" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' || bad="$bad $e"; done
+      [ -z "$bad" ] && { echo "job.$k.email=$X" >>"$KV"; ok "alerts to: $(echo "$X" | tr ',;' '  ' | xargs)"; break; }
+      fail "not a valid email:$bad"
+    done
+    # timeout - guardrails (Databricks documents no min/max; 0/blank = no timeout)
+    while :; do
+      ask X "  timeout for a whole run: seconds or 30m / 2h, between $((TIMEOUT_MIN/60))m and $((TIMEOUT_MAX/3600))h (blank = no timeout)" ""
+      [ -z "$X" ] && break
+      case "$X" in *h) secs=$(( ${X%h} * 3600 ));; *m) secs=$(( ${X%m} * 60 ));; *s) secs=${X%s};; *) secs="$X";; esac 2>/dev/null
+      if ! echo "$secs" | grep -qE '^[0-9]+$'; then fail "use a number of seconds, or e.g. 45m / 2h"; continue; fi
+      if [ "$secs" -lt $TIMEOUT_MIN ]; then fail "too short: minimum is $TIMEOUT_MIN s ($((TIMEOUT_MIN/60)) min) - shorter timeouts kill normal runs"; continue; fi
+      if [ "$secs" -gt $TIMEOUT_MAX ]; then fail "too long: maximum is $TIMEOUT_MAX s ($((TIMEOUT_MAX/3600)) h)"; continue; fi
+      echo "job.$k.timeout=$secs" >>"$KV"; ok "timeout: $secs s"; break
+    done
     CL=$(py job_clusters "{\"bundle_dir\":\"$BDIR\",\"key\":\"$k\"}")
     if [ "$CL" = "[]" ]; then
       pick single "  compute: serverless performance" "keep default" "STANDARD (cost optimised)" "PERFORMANCE_OPTIMIZED"
@@ -280,26 +419,35 @@ for j in a["jobs"].values():
 subprocess.run(["python3",helper,"write_prod",json.dumps(a)],check=True)
 EOF
 ok "targets/prod.yml written"
+fi
 
 # ---------- bind + validate ----------
 step "Link to existing dev assets + validate"
-if [ $NOBIND -eq 0 ] && confirm "Link the bundle to the EXISTING dev jobs/Genie spaces (dev deploys update them in place, no copies)?" y; then
-  for i in "${!JOB_IDS[@]}"; do spin "bind ${JOB_KEYS[$i]} -> job ${JOB_IDS[$i]}" databricks bundle deployment bind "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}" -t dev -p "$PROFILE" --auto-approve; done
-  for i in "${!GENIE_IDS[@]}"; do spin "bind ${GENIE_KEYS[$i]} -> Genie ${GENIE_IDS[$i]}" databricks bundle deployment bind "${GENIE_KEYS[$i]}" "${GENIE_IDS[$i]}" -t dev -p "$PROFILE" --auto-approve; done
+linked() {  # is this key already linked to this id in the bundle?
+  local key="$1" id="$2" e
+  for e in "${!EJK[@]}"; do [ "${EJK[$e]}" = "$key" ] && [ "${EJI[$e]}" = "$id" ] && return 0; done
+  for e in "${!EGK[@]}"; do [ "${EGK[$e]}" = "$key" ] && [ "${EGI[$e]}" = "$id" ] && return 0; done
+  return 1
+}
+bind_one() {  # bind_one key id label ; treats "already bound to this id" as success
+  local out; out=$(databricks bundle deployment bind "$1" "$2" -t dev -p "$PROFILE" --auto-approve 2>&1); local rc=$?
+  echo "$out" >>"$LOG"
+  if [ $rc -eq 0 ] || echo "$out" | grep -q "bound to the requested ID"; then ok "linked $3"; else fail "link $3"; echo "$out" | tail -3 | sed 's/^/      /'; fi
+}
+TO_BIND=0
+for i in "${!JOB_IDS[@]}"; do linked "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}" || TO_BIND=$((TO_BIND+1)); done
+for i in "${!GENIE_IDS[@]}"; do linked "${GENIE_KEYS[$i]}" "${GENIE_IDS[$i]}" || TO_BIND=$((TO_BIND+1)); done
+for i in "${!JOB_IDS[@]}"; do linked "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}" && ok "${JOB_KEYS[$i]}: already linked to job ${JOB_IDS[$i]}"; done
+for i in "${!GENIE_IDS[@]}"; do linked "${GENIE_KEYS[$i]}" "${GENIE_IDS[$i]}" && ok "${GENIE_KEYS[$i]}: already linked to Genie ${GENIE_IDS[$i]}"; done
+if [ $TO_BIND -gt 0 ] && [ $NOBIND -eq 0 ] && confirm "Link the $TO_BIND NEW item(s) to the existing dev jobs/Genie spaces (dev deploys update them in place, no copies)?" y; then
+  for i in "${!JOB_IDS[@]}"; do linked "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}" || bind_one "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}" "${JOB_KEYS[$i]} -> job ${JOB_IDS[$i]}"; done
+  for i in "${!GENIE_IDS[@]}"; do linked "${GENIE_KEYS[$i]}" "${GENIE_IDS[$i]}" || bind_one "${GENIE_KEYS[$i]}" "${GENIE_IDS[$i]}" "${GENIE_KEYS[$i]} -> Genie ${GENIE_IDS[$i]}"; done
 fi
 spin "validate dev" databricks bundle validate -t dev -p "$PROFILE"
 if [ -n "$PPROF" ]; then spin "validate prod" databricks bundle validate -t prod -p "$PPROF" || warn "prod validation failed - check targets/prod.yml (log: $LOG)"; fi
 
-# ---------- ADO pipeline + git ----------
+# ---------- git (local clone mode) ----------
 REPO=$(git -C "$BDIR" rev-parse --show-toplevel 2>/dev/null); [ -n "$WS_BDIR" ] && REPO=""
-step "Azure DevOps pipeline"
-if confirm "Create azure-pipelines.yml (validate on PR, approval + deploy to prod on merge)?" y; then
-  ROOT="${REPO:-$BDIR}"; [ -n "$WS_BDIR" ] && ROOT="$(dirname "$BDIR")"; WD=$(python3 -c "import os;print(os.path.relpath('$BDIR','$ROOT'))")
-  ask BR "Branch that deploys to prod" "$(git -C "$BDIR" branch --show-current 2>/dev/null || echo main)"
-  ask VG "ADO variable group with the prod service principal" "vg-fct-prod"
-  ask EN "ADO environment (approval gate)" "fct-prod"
-  py pipeline "{\"path\":\"$ROOT/azure-pipelines.yml\",\"working_dir\":\"$WD\",\"branch\":\"$BR\",\"vgroup\":\"$VG\",\"environment\":\"$EN\"}" >>"$LOG" && ok "$ROOT/azure-pipelines.yml"
-fi
 if [ -n "$REPO" ]; then
   step "Git"
   git -C "$REPO" status --short | sed 's/^/    /' | head -30
@@ -314,10 +462,9 @@ if [ -n "$WS_BDIR" ]; then
   rm -rf "$BDIR/.databricks"
   if [ $NOUPLOAD -eq 0 ] && confirm "Upload the bundle files back to $WS_BDIR ?" y; then
     spin "upload bundle to $WS_BDIR" databricks workspace import-dir "$BDIR" "$WS_BDIR" --overwrite -p "$PROFILE" || die "upload failed"
-    [ -f "$(dirname "$BDIR")/azure-pipelines.yml" ] && spin "upload azure-pipelines.yml to $WS_PARENT" databricks workspace import "$WS_PARENT/azure-pipelines.yml" --file "$(dirname "$BDIR")/azure-pipelines.yml" --format AUTO --overwrite -p "$PROFILE"
     info "Now open the Git folder in the workspace -> branch button -> Commit & Push."
   fi
 fi
 printf "\n${G}${B}Done.${R}  Bundle: %s\n" "${WS_BDIR:-$BDIR}"
-printf "  ${D}next:  cd %s && databricks bundle deploy -t dev -p %s   ·   prod via the ADO pipeline${R}\n" "$BDIR" "$PROFILE"
-printf "  ${D}Genie edited in dev later?  re-run:  %s --mode refresh-genie --bundle-dir %s${R}\n\n" "$0" "$BDIR"
+printf "  ${D}next:  push the bundle to your repo; your developers deploy prod with:  databricks bundle deploy -t prod${R}\n"
+printf "  ${D}changed jobs / Genie spaces in dev later?  re-run and choose \"Sync an EXISTING bundle from dev\"  (or: %s --mode sync --bundle-dir %s)${R}\n\n" "$0" "${WS_BDIR:-$BDIR}"
