@@ -10,13 +10,13 @@ HELPER="$HERE/dab_helper.py"
 LOG="$(mktemp -t dab-builder.XXXX)"
 
 # ---------- flags (for scripted / non-interactive use) ----------
-YES=0; NOBIND=0; F_PROFILE=""; F_DIR=""; F_NAME=""; F_JOBS=""; F_GENIE=""; F_PROD=""; F_MODE=""
+YES=0; NOBIND=0; NOUPLOAD=0; F_PROFILE=""; F_DIR=""; F_NAME=""; F_JOBS=""; F_GENIE=""; F_PROD=""; F_MODE=""
 while [ $# -gt 0 ]; do case "$1" in
-  --yes) YES=1;; --no-bind) NOBIND=1;;
+  --yes) YES=1;; --no-bind) NOBIND=1;; --no-upload) NOUPLOAD=1;;
   --profile) F_PROFILE="$2"; shift;; --bundle-dir) F_DIR="$2"; shift;; --bundle-name) F_NAME="$2"; shift;;
   --jobs) F_JOBS="$2"; shift;; --genie) F_GENIE="$2"; shift;; --prod-profile) F_PROD="$2"; shift;;
   --mode) F_MODE="$2"; shift;;   # new | existing | refresh-genie
-  -h|--help) sed -n '2,8p' "$0"; echo "flags: --profile P --mode new|existing|refresh-genie --bundle-dir D --bundle-name N --jobs id,id --genie id,id --prod-profile P --no-bind --yes"; exit 0;;
+  -h|--help) sed -n '2,8p' "$0"; echo "flags: --profile P --mode new|existing|refresh-genie --bundle-dir D --bundle-name N --jobs id,id --genie id,id --prod-profile P --no-bind --no-upload --yes"; exit 0;;
   *) echo "unknown flag $1"; exit 1;; esac; shift; done
 [ -t 0 ] || YES=1
 
@@ -128,13 +128,24 @@ ok "logged in as $ME · $DEV_HOST"
 step "Bundle"
 MODE="$F_MODE"
 if [ -z "$MODE" ]; then pick single "What do you want to do?" "Create a NEW bundle" "Add jobs / Genie spaces to an EXISTING bundle" "Refresh Genie spaces in an existing bundle (after editing them in dev)"; MODE=$(echo new existing refresh-genie | cut -d' ' -f$((PICKED+1))); fi
+info "Bundle folder can be local (your git clone) or a workspace path (/Workspace/... inside a Git folder)."
 if [ "$MODE" = new ]; then
   ask BNAME "Bundle name" "${F_NAME:-finops-control-tower}"
-  ask BDIR "Folder for the bundle (inside your local git clone)" "${F_DIR:-./$BNAME}"
-  mkdir -p "$BDIR"
+  ask BDIR "Folder for the bundle" "${F_DIR:-./$BNAME}"
 else
   ask BDIR "Path to the existing bundle folder" "${F_DIR:-.}"
-  [ -f "$BDIR/databricks.yml" ] || die "no databricks.yml in $BDIR"
+fi
+BDIR="${BDIR%/}"; WS_BDIR=""; WS_PARENT=""
+if [ "${BDIR#/Workspace/}" != "$BDIR" ]; then          # workspace path -> work on a local copy of its project folder
+  WS_BDIR="$BDIR"; WS_PARENT="$(dirname "$WS_BDIR")"
+  WORK="$HOME/.dab-builder/work/$(basename "$WS_PARENT")"
+  rm -rf "$WORK"; mkdir -p "$WORK"
+  spin "download $WS_PARENT (local working copy)" databricks workspace export-dir "$WS_PARENT" "$WORK" -p "$PROFILE" || die "cannot read $WS_PARENT"
+  BDIR="$WORK/$(basename "$WS_BDIR")"
+fi
+[ "$MODE" = new ] && mkdir -p "$BDIR"
+if [ "$MODE" != new ]; then
+  [ -f "$BDIR/databricks.yml" ] || die "no databricks.yml in ${WS_BDIR:-$BDIR}"
   BNAME=$(python3 -c "import yaml;print(yaml.safe_load(open('$BDIR/databricks.yml'))['bundle']['name'])")
 fi
 BDIR="$(cd "$BDIR" && pwd)"
@@ -181,7 +192,7 @@ for i in "${!JOB_IDS[@]}"; do
 done
 if [ ${#JOB_IDS[@]} -gt 0 ]; then
   JMAP=$(for i in "${!JOB_IDS[@]}"; do printf '"%s":%s,' "${JOB_KEYS[$i]}" "${JOB_IDS[$i]}"; done); JMAP="{${JMAP%,}}"
-  spin "download notebooks into src/ and make paths relative" py fix_jobs "{\"bundle_dir\":\"$BDIR\",\"profile\":\"$PROFILE\",\"jobs\":$JMAP}" || die "notebook download failed"
+  spin "download notebooks into src/ and make paths relative" py fix_jobs "{\"bundle_dir\":\"$BDIR\",\"profile\":\"$PROFILE\",\"jobs\":$JMAP,\"ws_bundle_dir\":\"$WS_BDIR\",\"ws_parent\":\"$WS_PARENT\"}" || die "notebook download failed"
   rm -rf "$TMPSRC"
 fi
 for i in "${!GENIE_IDS[@]}"; do
@@ -280,10 +291,10 @@ spin "validate dev" databricks bundle validate -t dev -p "$PROFILE"
 if [ -n "$PPROF" ]; then spin "validate prod" databricks bundle validate -t prod -p "$PPROF" || warn "prod validation failed - check targets/prod.yml (log: $LOG)"; fi
 
 # ---------- ADO pipeline + git ----------
-REPO=$(git -C "$BDIR" rev-parse --show-toplevel 2>/dev/null)
+REPO=$(git -C "$BDIR" rev-parse --show-toplevel 2>/dev/null); [ -n "$WS_BDIR" ] && REPO=""
 step "Azure DevOps pipeline"
 if confirm "Create azure-pipelines.yml (validate on PR, approval + deploy to prod on merge)?" y; then
-  ROOT="${REPO:-$BDIR}"; WD=$(python3 -c "import os;print(os.path.relpath('$BDIR','$ROOT'))")
+  ROOT="${REPO:-$BDIR}"; [ -n "$WS_BDIR" ] && ROOT="$(dirname "$BDIR")"; WD=$(python3 -c "import os;print(os.path.relpath('$BDIR','$ROOT'))")
   ask BR "Branch that deploys to prod" "$(git -C "$BDIR" branch --show-current 2>/dev/null || echo main)"
   ask VG "ADO variable group with the prod service principal" "vg-fct-prod"
   ask EN "ADO environment (approval gate)" "fct-prod"
@@ -298,6 +309,15 @@ if [ -n "$REPO" ]; then
   fi
 fi
 
-printf "\n${G}${B}Done.${R}  Bundle: %s\n" "$BDIR"
+if [ -n "$WS_BDIR" ]; then
+  step "Upload to the workspace"
+  rm -rf "$BDIR/.databricks"
+  if [ $NOUPLOAD -eq 0 ] && confirm "Upload the bundle files back to $WS_BDIR ?" y; then
+    spin "upload bundle to $WS_BDIR" databricks workspace import-dir "$BDIR" "$WS_BDIR" --overwrite -p "$PROFILE" || die "upload failed"
+    [ -f "$(dirname "$BDIR")/azure-pipelines.yml" ] && spin "upload azure-pipelines.yml to $WS_PARENT" databricks workspace import "$WS_PARENT/azure-pipelines.yml" --file "$(dirname "$BDIR")/azure-pipelines.yml" --format AUTO --overwrite -p "$PROFILE"
+    info "Now open the Git folder in the workspace -> branch button -> Commit & Push."
+  fi
+fi
+printf "\n${G}${B}Done.${R}  Bundle: %s\n" "${WS_BDIR:-$BDIR}"
 printf "  ${D}next:  cd %s && databricks bundle deploy -t dev -p %s   ·   prod via the ADO pipeline${R}\n" "$BDIR" "$PROFILE"
 printf "  ${D}Genie edited in dev later?  re-run:  %s --mode refresh-genie --bundle-dir %s${R}\n\n" "$0" "$BDIR"

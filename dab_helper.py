@@ -62,8 +62,9 @@ def fix_jobs(a):
         print("no workspace notebooks referenced"); return
     norm = lambda p: p if p.startswith("/Workspace/") else "/Workspace" + p
     EXT = {"PYTHON": ".py", "SQL": ".sql", "SCALA": ".scala", "R": ".r"}
-    dirs = sorted({os.path.dirname(norm(p)) for p in paths})
-    root = os.path.commonpath(dirs)                        # common folder of the notebooks actually used
+    ext_paths = [norm(p) for p in paths if not ((a.get("ws_parent") or "\0") and norm(p).startswith((a.get("ws_parent") or "\0").rstrip("/") + "/"))]
+    dirs = sorted({os.path.dirname(p) for p in ext_paths}) or ["/"]
+    root = os.path.commonpath(dirs)                        # common folder of the notebooks that must be downloaded
     src = os.path.join(bdir, "src")
     exported = {}
     def export(ws_path, obj_type, lang):
@@ -74,14 +75,37 @@ def fix_jobs(a):
                             "--file", local, "-p", prof], capture_output=True, text=True)
         if r.returncode: raise RuntimeError(f"export {ws_path}: {r.stderr[:200]}")
         exported[ws_path] = local
-    for p in sorted(paths):                               # 1) the notebooks the jobs run
+    ws_b, ws_p = a.get("ws_bundle_dir"), a.get("ws_parent")
+    sync_dirs = set()
+    def find_ext(base):
+        for ext in ("", ".py", ".sql", ".scala", ".r", ".ipynb"):
+            if os.path.exists(base + ext): return base + ext
+        raise FileNotFoundError(base)
+    to_export = []
+    for p in sorted(paths):
+        n = norm(p)
+        if ws_b and n.startswith(ws_b.rstrip("/") + "/"):          # already inside the bundle folder
+            exported[n] = find_ext(os.path.join(bdir, os.path.relpath(n, ws_b)))
+        elif ws_p and n.startswith(ws_p.rstrip("/") + "/"):        # next to the bundle (e.g. ../src in the same Git folder)
+            rel = os.path.relpath(n, ws_p)
+            exported[n] = find_ext(os.path.join(os.path.dirname(bdir), rel))
+            sync_dirs.add(rel.split("/")[0])
+        else:
+            to_export.append(p)
+    for p in to_export:                                   # 1) notebooks outside the project: download into src/
         st = cli(prof, "workspace", "get-status", norm(p))
         export(norm(p), st.get("object_type", "NOTEBOOK"), st.get("language", "PYTHON"))
-    for d in dirs:                                        # 2) everything next to them: notebooks run via dbutils.notebook.run / %run,
-        for o in cli(prof, "workspace", "list", d) or []: #    and python modules they import (same folder, not subfolders)
+    for d in sorted({os.path.dirname(norm(p)) for p in to_export}):   # 2) + notebooks/modules in the same folders
+        for o in cli(prof, "workspace", "list", d) or []:
             if o["path"] in exported: continue
             if o.get("object_type") == "NOTEBOOK": export(o["path"], "NOTEBOOK", o.get("language", "PYTHON"))
             elif o.get("object_type") == "FILE" and o["path"].endswith(".py"): export(o["path"], "FILE", None)
+    if sync_dirs:                                         # ship the sibling folders with the bundle
+        cp = os.path.join(bdir, "databricks.yml"); cfg = load(cp)
+        paths_ = cfg.setdefault("sync", {}).setdefault("paths", ["."])
+        for d in sorted(sync_dirs):
+            if f"../{d}" not in paths_: paths_.append(f"../{d}")
+        dump(cfg, cp, "# Declarative Automation Bundle - generated/updated by dab-builder\n# dev values live here; prod values live in targets/prod.yml\n")
     def local_file(abs_path): return exported[norm(abs_path)]
     resdir = os.path.join(bdir, "resources")
     for key, s in settings.items():
@@ -95,7 +119,7 @@ def fix_jobs(a):
                 nbt["notebook_path"] = os.path.relpath(local_file(src_t["notebook_path"]), resdir)
                 nbt["source"] = "WORKSPACE"
         dump(doc, f, f"# Generated from existing job id {jobs[key]} by dab-builder (databricks bundle generate job)\n")
-    print(json.dumps({"exported_root": root, "files": len(exported)}))
+    print(json.dumps({"exported_root": root, "files": len(exported), "sync": sorted(sync_dirs)}))
 
 def list_params(a):
     """unique job parameters with non-empty defaults across the selected jobs"""
