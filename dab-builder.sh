@@ -339,15 +339,13 @@ ask SP "Run prod jobs as service principal (application id, blank = deployer)" "
 [ -n "$SP" ] && echo "run_as_sp=$SP" >>"$KV"
 ask OWN "Give CAN_MANAGE on prod resources to a user email (Enter = nobody extra)" ""
 [ -n "$OWN" ] && echo "owner=$OWN" >>"$KV"
-info "Tags added to every prod resource"
-if [ $YES -eq 1 ]; then echo "tag.env=prod" >>"$KV"
-else
+info "Tags added to every prod resource (key=value, one per line; Enter on an empty line when done)"
+if [ $YES -eq 0 ]; then
   NT=0
-  if confirm "  add tag env=prod ?" y; then echo "tag.env=prod" >>"$KV"; NT=1; ok "tag env=prod"; fi
   while :; do
-    printf "  ${B}?${R}   tag #%s ${D}(key=value, press Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
+    printf "  ${B}?${R}   tag #%s ${D}(key=value, Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
     [ -z "$T" ] && break
-    case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value (e.g. team=data)"; continue;; esac
+    case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value"; continue;; esac
     K="$(echo "${T%%=*}" | sed 's/^ *//;s/ *$//')"; V="$(echo "${T#*=}" | sed 's/^ *//;s/ *$//')"
     echo "tag.$K=$V" >>"$KV"; NT=$((NT+1)); ok "tag $K=$V"
   done
