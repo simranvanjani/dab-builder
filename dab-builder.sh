@@ -305,7 +305,7 @@ if [ ${#GENIE_IDS[@]} -gt 0 ]; then
   if [ -n "$NEWCATS" ] && [ "$MODE" != sync ]; then
     info "Genie spaces use catalogs: ${NEWCATS# }"
     if confirm "Do prod catalogs have DIFFERENT names than dev?" n; then
-      for c in $NEWCATS; do ask PC "  prod catalog for '$c'" "${c}_prod"; CMAP="$CMAP\"$c\":\"$PC\","; done
+      for c in $NEWCATS; do ask PC "  prod catalog name for '$c' (Enter = same name)" ""; CMAP="$CMAP\"$c\":\"${PC:-$c}\","; done
     fi
   fi
   DEVWH=$(grep -h -E '^\s*warehouse_id:' resources/*.yml 2>/dev/null | head -1 | awk '{print $2}' | tr -d '"')
@@ -337,7 +337,8 @@ done
 echo "host=$PHOST" >>"$KV"; ok "prod host: $PHOST"
 ask SP "Run prod jobs as service principal (application id, blank = deployer)" ""
 [ -n "$SP" ] && echo "run_as_sp=$SP" >>"$KV"
-echo "owner=$ME" >>"$KV"
+ask OWN "Give CAN_MANAGE on prod resources to a user email (Enter = nobody extra)" ""
+[ -n "$OWN" ] && echo "owner=$OWN" >>"$KV"
 info "Tags added to every prod resource"
 if [ $YES -eq 1 ]; then echo "tag.env=prod" >>"$KV"
 else
@@ -346,15 +347,23 @@ else
   while :; do
     printf "  ${B}?${R}   tag #%s ${D}(key=value, press Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
     [ -z "$T" ] && break
-    case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value (e.g. cost_center=FIN-OPS-001)"; continue;; esac
+    case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value (e.g. team=data)"; continue;; esac
     K="$(echo "${T%%=*}" | sed 's/^ *//;s/ *$//')"; V="$(echo "${T#*=}" | sed 's/^ *//;s/ *$//')"
     echo "tag.$K=$V" >>"$KV"; NT=$((NT+1)); ok "tag $K=$V"
   done
   info "$NT tag(s) for prod"
 fi
-for i in "${!VAR_NAMES[@]}"; do pv="$(prodvar "${VAR_NAMES[$i]}")"; ask V "  prod value for \${var.${VAR_NAMES[$i]}}" "${pv:-${VAR_DEV[$i]}}"; echo "var.${VAR_NAMES[$i]}=$V" >>"$KV"; done
+for i in "${!VAR_NAMES[@]}"; do
+  pv="$(prodvar "${VAR_NAMES[$i]}")"
+  if [ -n "$pv" ]; then ask V "  prod value for \${var.${VAR_NAMES[$i]}} (Enter = keep current)" "$pv"
+  else ask V "  prod value for \${var.${VAR_NAMES[$i]}} (Enter = same as dev)" ""; [ -z "$V" ] && V="${VAR_DEV[$i]}"; fi
+  echo "var.${VAR_NAMES[$i]}=$V" >>"$KV"
+done
 if [ ${#GENIE_IDS[@]} -gt 0 ]; then
-  pv="$(prodvar genie_warehouse_id)"; ask V "  prod SQL warehouse id for Genie (\${var.genie_warehouse_id})" "${pv:-$DEVWH}"; echo "var.genie_warehouse_id=$V" >>"$KV"
+  pv="$(prodvar genie_warehouse_id)"
+  if [ -n "$pv" ]; then ask V "  prod SQL warehouse id for Genie (Enter = keep current)" "$pv"
+  else ask V "  prod SQL warehouse id for Genie (Enter = same as dev)" ""; [ -z "$V" ] && V="$DEVWH"; fi
+  echo "var.genie_warehouse_id=$V" >>"$KV"
   for kvp in ${CMAP//,/ }; do d=$(echo "$kvp" | cut -d'"' -f2); p=$(echo "$kvp" | cut -d'"' -f4); echo "var.$(slug "$d")_catalog=$p" >>"$KV"; done
 fi
 if [ ${#JOB_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
@@ -362,14 +371,16 @@ if [ ${#JOB_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
   for i in $PICKED; do k="${JOB_KEYS[$i]}"; printf "\n  ${B}%s${R}\n" "$k"
     # schedule - always UTC (no timezone choice); people convert their local time into the cron
     while :; do
-      ask X "  cron in UTC (Quartz: sec min hour day month weekday, e.g. 0 30 20 * * ? = 20:30 UTC; blank = no schedule)" "0 0 2 * * ?"
-      [ -z "$X" ] && break
-      nf=$(echo "$X" | awk '{print NF}'); [ "$nf" -ge 6 ] && [ "$nf" -le 7 ] && { echo "job.$k.cron=$X" >>"$KV"; echo "job.$k.tz=UTC" >>"$KV"; ok "schedule: $X (UTC)"; break; }
-      fail "a Quartz cron has 6 or 7 fields (got $nf), e.g. 0 0 2 * * ?"
+      ask X "  cron in UTC (Quartz: sec min hour day month weekday, e.g. 0 30 20 * * ? = 20:30 UTC daily; Enter = no schedule)" ""
+      X="$(echo "$X" | sed 's/^ *//;s/ *$//')"; [ -z "$X" ] && break
+      nf=$(echo "$X" | awk '{print NF}')
+      if ! echo "$X" | grep -qE '^[0-9A-Za-z*?/,#-]+( +[0-9A-Za-z*?/,#-]+){5,6}$'; then
+        fail "invalid cron: only digits, letters, * ? / , - # and spaces; 6 or 7 fields (got $nf)"; continue; fi
+      echo "job.$k.cron=$X" >>"$KV"; echo "job.$k.tz=UTC" >>"$KV"; ok "schedule: $X (UTC)"; break
     done
     # failure emails - any number, comma / space separated, each validated
     while :; do
-      ask X "  email(s) on failure, comma-separated (blank = none)" "$ME"
+      ask X "  email(s) on failure, comma-separated (Enter = no alerts)" ""
       [ -z "$X" ] && break
       bad=""; for e in $(echo "$X" | tr ',;' '  '); do echo "$e" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' || bad="$bad $e"; done
       [ -z "$bad" ] && { echo "job.$k.email=$X" >>"$KV"; ok "alerts to: $(echo "$X" | tr ',;' '  ' | xargs)"; break; }
