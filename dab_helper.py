@@ -128,7 +128,7 @@ def list_params(a):
         job = load(os.path.join(a["bundle_dir"], "resources", f"{key}.job.yml"))["resources"]["jobs"][key]
         for p in job.get("parameters") or []:
             d = str(p.get("default", ""))
-            if d and not d.startswith("${"): out.setdefault(p["name"], d)
+            if not d.startswith("${"): out.setdefault(p["name"], d)
     print(json.dumps(out))
 
 def variablize(a):
@@ -198,6 +198,69 @@ def inventory(a):
     if os.path.exists(pp):
         out["prod_vars"] = {k: str(v) for k, v in ((load(pp).get("targets") or {}).get("prod", {}).get("variables") or {}).items()}
     print(json.dumps(out))
+
+def job_info(a):
+    """details of a bundled job used by the prod wizard"""
+    job = load(os.path.join(a["bundle_dir"], "resources", f"{a['key']}.job.yml"))["resources"]["jobs"][a["key"]]
+    cl = []
+    for c in job.get("job_clusters") or []:
+        nc = c.get("new_cluster", {})
+        cl.append({"key": c["job_cluster_key"], "node": nc.get("node_type_id", ""), "workers": nc.get("num_workers", ""),
+                   "autoscale": nc.get("autoscale", {}), "spark_version": nc.get("spark_version", ""), "policy_id": nc.get("policy_id", "")})
+    print(json.dumps({"tasks": [t["task_key"] for t in job.get("tasks") or []], "clusters": cl,
+                      "environments": [e.get("environment_key") for e in job.get("environments") or []]}))
+
+def bundle_info(a):
+    cfg = load(os.path.join(a["bundle_dir"], "databricks.yml")); resdir = os.path.join(a["bundle_dir"], "resources"); pipes = False
+    for f in os.listdir(resdir) if os.path.isdir(resdir) else []:
+        if f.endswith(".yml") and (load(os.path.join(resdir, f)).get("resources") or {}).get("pipelines"): pipes = True
+    print(json.dumps({"pipelines": pipes, "artifacts": bool(cfg.get("artifacts"))}))
+
+def write_prod_kv(a):
+    """build targets/prod.yml from wizard lines 'path<TAB>op<TAB>json' and merge into the existing file.
+       path: target.<x...> | job.<key>.<x...> | genie.<key>.<x...> ; op: '=' set, '+' append to a list"""
+    t = {"mode": "production"}
+    def node(path):
+        parts = path.split(".")
+        if parts[0] == "job":   root, parts = t.setdefault("resources", {}).setdefault("jobs", {}).setdefault(parts[1], {}), parts[2:]
+        elif parts[0] == "genie": root, parts = t.setdefault("resources", {}).setdefault("genie_spaces", {}).setdefault(parts[1], {}), parts[2:]
+        else: root, parts = t, parts[1:]
+        for p in parts[:-1]: root = root.setdefault(p, {})
+        return root, parts[-1]
+    for line in open(a["kv_file"]):
+        line = line.rstrip("\n")
+        if not line.strip(): continue
+        path, op, val = line.split("\t", 2); val = json.loads(val)
+        d, k = node(path)
+        if op == "+": d.setdefault(k, []).append(val)
+        else: d[k] = val
+    path = os.path.join(a["bundle_dir"], "targets", "prod.yml")
+    old = (load(path).get("targets") or {}).get("prod", {}) if os.path.exists(path) else {}
+    KEYED = {"tasks": "task_key", "job_clusters": "job_cluster_key", "environments": "environment_key"}
+    def pid(x): return x.get("user_name") or x.get("group_name") or x.get("service_principal_name")
+    def merge(x, y, key=None):
+        if isinstance(x, dict) and isinstance(y, dict):
+            for k, v in y.items(): x[k] = merge(x.get(k), v, k) if k in x else v
+            return x
+        if isinstance(x, list) and isinstance(y, list):
+            if key in KEYED:
+                kk = KEYED[key]; idx = {i.get(kk): i for i in x}
+                for i in y:
+                    if i.get(kk) in idx: merge(idx[i[kk]], i)
+                    else: x.append(i)
+                return x
+            if key == "permissions":
+                idx = {pid(i): i for i in x}
+                for i in y:
+                    if pid(i) in idx: idx[pid(i)].update(i)
+                    else: x.append(i)
+                return x
+            return y
+        return y
+    dump({"targets": {"prod": merge(old, t)}}, path,
+         "# PROD settings - everything that differs from dev. Generated/updated by dab-builder.\n"
+         "# Any target setting from the bundle docs can be added or edited here by hand.\n")
+    print(path)
 
 def write_prod(a):
     """targets/prod.yml: host, mode, run_as, tags, variables and per-job overrides (schedule, alerts, timeout, compute)"""

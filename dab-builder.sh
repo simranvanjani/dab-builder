@@ -285,10 +285,11 @@ if [ ${#JOB_KEYS[@]} -gt 0 ]; then
   LABELS=(); ALREADY=""
   for i in "${!PN[@]}"; do
     dv="$(devvar "${PN[$i]}")"; [ -n "$dv" ] && PV[$i]="$dv"        # keep the bundle's current dev value
-    case "$DECLARED" in *" ${PN[$i]} "*) ALREADY="$ALREADY $i"; LABELS+=("${PN[$i]}  ${D}(already a variable · dev = ${PV[$i]})${R}");; *) LABELS+=("${PN[$i]}  ${D}(dev = ${PV[$i]})${R}");; esac
+    shown="${PV[$i]:-<empty>}"
+    case "$DECLARED" in *" ${PN[$i]} "*) ALREADY="$ALREADY $i"; LABELS+=("${PN[$i]}  ${D}(already a variable · dev = $shown)${R}");; *) LABELS+=("${PN[$i]}  ${D}(dev = $shown)${R}");; esac
   done
   if [ "$MODE" = sync ]; then PICKED="$ALREADY"
-  elif [ $YES -eq 1 ]; then PICKED=""; for i in "${!PN[@]}"; do PICKED="$PICKED $i"; done
+  elif [ $YES -eq 1 ]; then PICKED=""; for i in "${!PN[@]}"; do [ -n "${PV[$i]}" ] && PICKED="$PICKED $i"; done
   else info "Job parameters whose value should differ in prod become bundle variables (\${var.name})."; PRESEL="$ALREADY"; pick multi "Make these parameters per-environment" "${LABELS[@]}"; fi
   SELJSON=""; VAR_NAMES=(); VAR_DEV=()
   for i in $PICKED; do SELJSON="$SELJSON\"${PN[$i]}\":\"${PV[$i]}\","; VAR_NAMES+=("${PN[$i]}"); VAR_DEV+=("${PV[$i]}"); done
@@ -320,113 +321,218 @@ if [ "$MODE" = sync ]; then
     for pr in "${PROFILES[@]}"; do [ "$(databricks auth describe -p "$pr" 2>/dev/null | awk '/^Host:/{print $2}')" = "$PH" ] && databricks current-user me -p "$pr" >/dev/null 2>&1 && { PPROF="$pr"; break; }; done; fi
 else
 step "Prod settings  (targets/prod.yml)"
+info "Sections you don't need can be skipped (default answer is shown in [ ])."
 KV="$LOG.kv"; : >"$KV"
+J()  { python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }                                  # JSON string
+JL() { python3 -c 'import json,sys,re;print(json.dumps([x for x in re.split(r"[,;\s]+",sys.argv[1]) if x]))' "$1"; }  # JSON list
+JO() { python3 -c 'import json,sys;print(json.dumps(dict(p.strip().split("=",1) for p in sys.argv[1].split(",") if "=" in p)))' "$1"; }  # k=v,k=v -> JSON object
+kv() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"$KV"; }
+dur() {  # seconds from 7200 / 30m / 2h / 90s ; empty if invalid
+  local x="$1" n; case "$x" in *h) n=${x%h}; m=3600;; *m) n=${x%m}; m=60;; *s) n=${x%s}; m=1;; *) n=$x; m=1;; esac
+  echo "$n" | grep -qE '^[0-9]+$' && echo $((n*m)); }
+ask_int() {  # ask_int VAR "prompt" min max   (blank allowed)
+  local __v="$1" q="$2" lo="$3" hi="$4" x
+  while :; do ask x "$q" ""; [ -z "$x" ] && { printf -v "$__v" ''; return; }
+    if echo "$x" | grep -qE '^[0-9]+$' && [ "$x" -ge "$lo" ] && [ "$x" -le "$hi" ]; then printf -v "$__v" '%s' "$x"; return; fi
+    fail "enter a whole number between $lo and $hi (or Enter to skip)"; [ $YES -eq 1 ] && { printf -v "$__v" ''; return; }; done; }
+ask_emails() {  # ask_emails VAR "prompt"  -> JSON list or empty
+  local __v="$1" q="$2" x bad e
+  while :; do ask x "$q" ""; [ -z "$x" ] && { printf -v "$__v" ''; return; }
+    bad=""; for e in $(echo "$x" | tr ',;' '  '); do echo "$e" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' || bad="$bad $e"; done
+    [ -z "$bad" ] && { printf -v "$__v" '%s' "$(JL "$x")"; return; }; fail "not a valid email:$bad"; done; }
+ask_dur() {  # ask_dur VAR "prompt" min max
+  local __v="$1" q="$2" lo="$3" hi="$4" x secs
+  while :; do ask x "$q" ""; [ -z "$x" ] && { printf -v "$__v" ''; return; }
+    secs=$(dur "$x"); if [ -z "$secs" ]; then fail "use seconds, or e.g. 45m / 2h"; continue; fi
+    if [ "$secs" -lt "$lo" ] || [ "$secs" -gt "$hi" ]; then fail "must be between $((lo/60))m and $((hi/3600))h"; continue; fi
+    printf -v "$__v" '%s' "$secs"; return; done; }
+add_principals() {  # add_principals <kv path> "levels..."   -> appends {user_name|group_name|service_principal_name, level}
+  local path="$1"; shift; local levels=("$@") ty nm lv
+  while :; do
+    pick single "  Who?" "a user (email)" "a group" "a service principal (application id)"; ty=$(echo user_name group_name service_principal_name | cut -d' ' -f$((PICKED+1)))
+    ask nm "  name / email / application id" ""; [ -z "$nm" ] && break
+    pick single "  Permission level" "${levels[@]}"; lv="${levels[$PICKED]}"
+    kv "$path" "+" "{\"$ty\": $(J "$nm"), \"level\": \"$lv\"}"; ok "$ty $nm: $lv"
+    confirm "  Add another?" n || break
+  done; }
+cron_loop() {  # cron_loop VAR  -> sets VAR to a validated quartz cron, or empty for none
+  local __v="$1" x
+  while :; do
+    ask x "  cron in UTC (Quartz: sec min hour day month weekday; example = 02:00 UTC daily; type none for no schedule)" "0 0 2 * * ?"
+    x="$(echo "$x" | sed 's/^ *//;s/ *$//')"; case "$x" in ""|none|NONE|None|-) printf -v "$__v" ''; return;; esac
+    if echo "$x" | grep -qE '^[0-9A-Za-z*?/,#-]+( +[0-9A-Za-z*?/,#-]+){5,6}$'; then printf -v "$__v" '%s' "$x"; return; fi
+    fail "invalid cron: only digits, letters, * ? / , - # and spaces; 6 or 7 fields"; done; }
+
+# ---- A. workspace & identity ----
+printf "\n  ${B}A. Workspace & identity${R}\n"
 PPROF="$F_PROD"; PHOST=""
 while [ -z "$PHOST" ]; do
   if [ -z "$PPROF" ]; then pick single "Prod workspace" "${PROFILES[@]}" "enter a URL"; [ "$PICKED" = "${#PROFILES[@]}" ] && ask PHOST "Prod workspace URL" "https://adb-xxxx.azuredatabricks.net" || PPROF="${PROFILES[$PICKED]}"; fi
   if [ -n "$PPROF" ]; then
-    if databricks current-user me -p "$PPROF" >/dev/null 2>>"$LOG"; then
-      PHOST=$(databricks auth describe -p "$PPROF" 2>/dev/null | awk '/^Host:/{print $2}')
-    else
-      fail "profile '$PPROF' cannot log in (deleted workspace or expired login) - pick another"; PPROF=""
-      [ $YES -eq 1 ] && die "no working prod profile"
-    fi
+    if databricks current-user me -p "$PPROF" >/dev/null 2>>"$LOG"; then PHOST=$(databricks auth describe -p "$PPROF" 2>/dev/null | awk '/^Host:/{print $2}')
+    else fail "profile '$PPROF' cannot log in (deleted workspace or expired login) - pick another"; PPROF=""; [ $YES -eq 1 ] && die "no working prod profile"; fi
   fi
 done
 [ "$PHOST" = "$DEV_HOST" ] && warn "prod host is the same workspace as dev"
-echo "host=$PHOST" >>"$KV"; ok "prod host: $PHOST"
-ask SP "Run prod jobs as service principal (application id, blank = deployer)" ""
-[ -n "$SP" ] && echo "run_as_sp=$SP" >>"$KV"
-ask OWN "Give CAN_MANAGE on prod resources to a user email (Enter = nobody extra)" ""
-[ -n "$OWN" ] && echo "owner=$OWN" >>"$KV"
-info "Tags added to every prod resource (key=value, one per line; Enter on an empty line when done)"
-if [ $YES -eq 0 ]; then
-  NT=0
-  while :; do
-    printf "  ${B}?${R}   tag #%s ${D}(key=value, Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
+kv target.workspace.host "=" "$(J "$PHOST")"; ok "prod host: $PHOST"
+ask RP "  deployment folder (root_path)" '/Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}'
+kv target.workspace.root_path "=" "$(J "$RP")"
+if confirm "  Set advanced workspace paths (artifact_path, state_path, resource_path)?" n; then
+  for f in artifact_path state_path resource_path; do ask X "    $f (Enter = default)" ""; [ -n "$X" ] && kv "target.workspace.$f" "=" "$(J "$X")"; done
+fi
+pick single "Prod jobs run as" "the identity that deploys (default)" "a service principal" "a user" "a group"
+case "$PICKED" in
+  1) ask X "  service principal application id" ""; [ -n "$X" ] && kv target.run_as.service_principal_name "=" "$(J "$X")";;
+  2) ask X "  user email" ""; [ -n "$X" ] && kv target.run_as.user_name "=" "$(J "$X")";;
+  3) ask X "  group name" ""; [ -n "$X" ] && kv target.run_as.group_name "=" "$(J "$X")";;
+esac
+
+# ---- B. access ----
+printf "\n  ${B}B. Access to all prod resources${R}\n"
+if confirm "  Grant permissions on all prod resources (users / groups / service principals)?" n; then
+  add_principals target.permissions CAN_VIEW CAN_RUN CAN_MANAGE
+fi
+
+# ---- C. presets (apply to every resource) ----
+printf "\n  ${B}C. Presets (apply to every prod resource)${R}\n"
+info "Tags (key=value, one per line; Enter on an empty line when done)"
+if [ $YES -eq 0 ]; then NT=0
+  while :; do printf "  ${B}?${R}   tag #%s ${D}(key=value, Enter when done)${R} " "$((NT+1))" >/dev/tty; IFS= read -r T </dev/tty
     [ -z "$T" ] && break
     case "$T" in *=*) [ -n "${T%%=*}" ] || { fail "missing key in '$T'"; continue; };; *) fail "use key=value"; continue;; esac
     K="$(echo "${T%%=*}" | sed 's/^ *//;s/ *$//')"; V="$(echo "${T#*=}" | sed 's/^ *//;s/ *$//')"
-    echo "tag.$K=$V" >>"$KV"; NT=$((NT+1)); ok "tag $K=$V"
-  done
-  info "$NT tag(s) for prod"
+    kv "target.presets.tags.$K" "=" "$(J "$V")"; NT=$((NT+1)); ok "tag $K=$V"
+  done; info "$NT tag(s) for prod"; fi
+pick single "Schedules & triggers of ALL prod jobs" "as set per job (default)" "PAUSE all" "UNPAUSE all"
+[ "$PICKED" = 1 ] && kv target.presets.trigger_pause_status "=" '"PAUSED"'; [ "$PICKED" = 2 ] && kv target.presets.trigger_pause_status "=" '"UNPAUSED"'
+ask_int X "  Max concurrent runs for ALL jobs (Enter = per job)" 1 1000; [ -n "$X" ] && kv target.presets.jobs_max_concurrent_runs "=" "$X"
+ask X "  Prefix for ALL prod resource names (Enter = none)" ""; [ -n "$X" ] && kv target.presets.name_prefix "=" "$(J "$X")"
+BI=$(py bundle_info "{\"bundle_dir\":\"$BDIR\"}")
+if [ "$(echo "$BI" | python3 -c 'import json,sys;print(json.load(sys.stdin)["pipelines"])')" = True ]; then
+  pick single "Pipelines development mode in prod" "leave as is" "false (recommended)" "true"; [ "$PICKED" = 1 ] && kv target.presets.pipelines_development "=" false; [ "$PICKED" = 2 ] && kv target.presets.pipelines_development "=" true; fi
+if [ "$(echo "$BI" | python3 -c 'import json,sys;print(json.load(sys.stdin)["artifacts"])')" = True ]; then
+  confirm "  Dynamic wheel versions for artifacts (artifacts_dynamic_version)?" n && kv target.presets.artifacts_dynamic_version "=" true; fi
+
+# ---- D. deployment guard & files ----
+printf "\n  ${B}D. Deployment guard & files${R}\n"
+ask X "  Only allow prod deploys from this git branch (Enter = any branch)" ""; [ -n "$X" ] && kv target.git.branch "=" "$(J "$X")"
+if confirm "  Change which files are deployed to prod (sync include / exclude)?" n; then
+  ask X "    include patterns, comma-separated (Enter = none)" ""; [ -n "$X" ] && kv target.sync.include "=" "$(JL "$X")"
+  ask X "    exclude patterns, comma-separated (Enter = none)" ""; [ -n "$X" ] && kv target.sync.exclude "=" "$(JL "$X")"
 fi
+
+# ---- E. variables ----
+printf "\n  ${B}E. Variable values in prod${R}\n"
 for i in "${!VAR_NAMES[@]}"; do
   pv="$(prodvar "${VAR_NAMES[$i]}")"
   if [ -n "$pv" ]; then ask V "  prod value for \${var.${VAR_NAMES[$i]}} (Enter = keep current)" "$pv"
   else ask V "  prod value for \${var.${VAR_NAMES[$i]}} (Enter = same as dev)" ""; [ -z "$V" ] && V="${VAR_DEV[$i]}"; fi
-  echo "var.${VAR_NAMES[$i]}=$V" >>"$KV"
+  kv "target.variables.${VAR_NAMES[$i]}" "=" "$(J "$V")"
 done
 if [ ${#GENIE_IDS[@]} -gt 0 ]; then
   pv="$(prodvar genie_warehouse_id)"
   if [ -n "$pv" ]; then ask V "  prod SQL warehouse id for Genie (Enter = keep current)" "$pv"
   else ask V "  prod SQL warehouse id for Genie (Enter = same as dev)" ""; [ -z "$V" ] && V="$DEVWH"; fi
-  echo "var.genie_warehouse_id=$V" >>"$KV"
-  for kvp in ${CMAP//,/ }; do d=$(echo "$kvp" | cut -d'"' -f2); p=$(echo "$kvp" | cut -d'"' -f4); echo "var.$(slug "$d")_catalog=$p" >>"$KV"; done
+  kv target.variables.genie_warehouse_id "=" "$(J "$V")"
+  for kvp in ${CMAP//,/ }; do d=$(echo "$kvp" | cut -d'"' -f2); p=$(echo "$kvp" | cut -d'"' -f4); kv "target.variables.$(slug "$d")_catalog" "=" "$(J "$p")"; done
 fi
+
+# ---- F. per job ----
 if [ ${#JOB_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
-  pick multi "Jobs to customise for prod (schedule, compute, alerts)" "${JOB_KEYS[@]}"
-  for i in $PICKED; do k="${JOB_KEYS[$i]}"; printf "\n  ${B}%s${R}\n" "$k"
-    # schedule - always UTC (no timezone choice); people convert their local time into the cron
-    while :; do
-      ask X "  cron in UTC (Quartz: sec min hour day month weekday; example = 02:00 UTC daily; type none for no schedule)" "0 0 2 * * ?"
-      X="$(echo "$X" | sed 's/^ *//;s/ *$//')"; case "$X" in ""|none|NONE|None|-) info "no schedule"; break;; esac
-      nf=$(echo "$X" | awk '{print NF}')
-      if ! echo "$X" | grep -qE '^[0-9A-Za-z*?/,#-]+( +[0-9A-Za-z*?/,#-]+){5,6}$'; then
-        fail "invalid cron: only digits, letters, * ? / , - # and spaces; 6 or 7 fields (got $nf)"; continue; fi
-      echo "job.$k.cron=$X" >>"$KV"; echo "job.$k.tz=UTC" >>"$KV"; ok "schedule: $X (UTC)"; break
-    done
-    # failure emails - any number, comma / space separated, each validated
-    while :; do
-      ask X "  email(s) on failure, comma-separated (Enter = no alerts)" ""
-      [ -z "$X" ] && break
-      bad=""; for e in $(echo "$X" | tr ',;' '  '); do echo "$e" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' || bad="$bad $e"; done
-      [ -z "$bad" ] && { echo "job.$k.email=$X" >>"$KV"; ok "alerts to: $(echo "$X" | tr ',;' '  ' | xargs)"; break; }
-      fail "not a valid email:$bad"
-    done
-    # timeout - guardrails (Databricks documents no min/max; 0/blank = no timeout)
-    while :; do
-      ask X "  timeout for a whole run: seconds or 30m / 2h, between $((TIMEOUT_MIN/60))m and $((TIMEOUT_MAX/3600))h (blank = no timeout)" ""
-      [ -z "$X" ] && break
-      case "$X" in *h) secs=$(( ${X%h} * 3600 ));; *m) secs=$(( ${X%m} * 60 ));; *s) secs=${X%s};; *) secs="$X";; esac 2>/dev/null
-      if ! echo "$secs" | grep -qE '^[0-9]+$'; then fail "use a number of seconds, or e.g. 45m / 2h"; continue; fi
-      if [ "$secs" -lt $TIMEOUT_MIN ]; then fail "too short: minimum is $TIMEOUT_MIN s ($((TIMEOUT_MIN/60)) min) - shorter timeouts kill normal runs"; continue; fi
-      if [ "$secs" -gt $TIMEOUT_MAX ]; then fail "too long: maximum is $TIMEOUT_MAX s ($((TIMEOUT_MAX/3600)) h)"; continue; fi
-      echo "job.$k.timeout=$secs" >>"$KV"; ok "timeout: $secs s"; break
-    done
-    CL=$(py job_clusters "{\"bundle_dir\":\"$BDIR\",\"key\":\"$k\"}")
-    if [ "$CL" = "[]" ]; then
-      pick single "  compute: serverless performance" "keep default" "STANDARD (cost optimised)" "PERFORMANCE_OPTIMIZED"
-      [ "$PICKED" = 1 ] && echo "job.$k.performance_target=STANDARD" >>"$KV"; [ "$PICKED" = 2 ] && echo "job.$k.performance_target=PERFORMANCE_OPTIMIZED" >>"$KV"
+  printf "\n  ${B}F. Per-job prod settings${R}\n"
+  pick multi "Jobs to customise for prod" "${JOB_KEYS[@]}"
+  for i in $PICKED; do k="${JOB_KEYS[$i]}"; JP="job.$k"; printf "\n  ${C}${B}── %s ──${R}\n" "$k"
+    JINFO=$(py job_info "{\"bundle_dir\":\"$BDIR\",\"key\":\"$k\"}")
+    if confirm "  Rename or describe it in prod?" n; then
+      ask X "    prod job name (Enter = keep)" ""; [ -n "$X" ] && kv "$JP.name" "=" "$(J "$X")"
+      ask X "    description (Enter = keep)" ""; [ -n "$X" ] && kv "$JP.description" "=" "$(J "$X")"; fi
+    # when it runs
+    pick single "  How should it run in prod?" "keep as in dev" "on a schedule (cron, UTC)" "when files arrive (file arrival)" "when tables are updated (table update)" "continuously" 
+    case "$PICKED" in
+      1) cron_loop CR; if [ -n "$CR" ]; then pick single "    schedule state" "UNPAUSED (runs)" "PAUSED"; ps=$([ "$PICKED" = 1 ] && echo PAUSED || echo UNPAUSED)
+           kv "$JP.schedule" "=" "{\"quartz_cron_expression\": $(J "$CR"), \"timezone_id\": \"UTC\", \"pause_status\": \"$ps\"}"; ok "schedule: $CR (UTC, $ps)"; fi;;
+      2) ask X "    storage location / volume path to watch (e.g. /Volumes/<catalog>/<schema>/<volume>/)" ""
+         [ -n "$X" ] && kv "$JP.trigger" "=" "{\"file_arrival\": {\"url\": $(J "$X")}, \"pause_status\": \"UNPAUSED\"}" && ok "file arrival trigger";;
+      3) ask X "    tables, comma-separated (catalog.schema.table)" ""
+         if [ -n "$X" ]; then pick single "    run when" "ANY of the tables is updated" "ALL tables are updated"; cnd=$([ "$PICKED" = 1 ] && echo ALL_UPDATED || echo ANY_UPDATED)
+           kv "$JP.trigger" "=" "{\"table_update\": {\"table_names\": $(JL "$X"), \"condition\": \"$cnd\"}, \"pause_status\": \"UNPAUSED\"}"; ok "table update trigger"; fi;;
+      4) kv "$JP.continuous" "=" '{"pause_status": "UNPAUSED"}'; ok "continuous";;
+    esac
+    # alerts
+    ask_emails E "  email(s) on failure, comma-separated (Enter = none)"; [ -n "$E" ] && kv "$JP.email_notifications.on_failure" "=" "$E"
+    if confirm "  More email alerts (on start / on success / when a run is too slow)?" n; then
+      ask_emails E "    on start (Enter = none)"; [ -n "$E" ] && kv "$JP.email_notifications.on_start" "=" "$E"
+      ask_emails E "    on success (Enter = none)"; [ -n "$E" ] && kv "$JP.email_notifications.on_success" "=" "$E"
+      ask_emails E "    when a run passes the runtime warning below (Enter = none)"; [ -n "$E" ] && kv "$JP.email_notifications.on_duration_warning_threshold_exceeded" "=" "$E"
+    fi
+    if confirm "  Webhook alerts (Slack / Teams / PagerDuty notification destinations)?" n; then
+      for ev in on_failure on_success on_start on_duration_warning_threshold_exceeded; do
+        ask X "    destination id(s) for $ev, comma-separated (Enter = none)" ""
+        [ -n "$X" ] && kv "$JP.webhook_notifications.$ev" "=" "$(python3 -c 'import json,sys,re;print(json.dumps([{"id":x} for x in re.split(r"[,;\s]+",sys.argv[1]) if x]))' "$X")"
+      done; fi
+    confirm "  Mute alerts for skipped and cancelled runs?" n && kv "$JP.notification_settings" "=" '{"no_alert_for_skipped_runs": true, "no_alert_for_canceled_runs": true}'
+    # limits
+    ask_dur X "  timeout for a whole run: seconds or 30m / 2h, between $((TIMEOUT_MIN/60))m and $((TIMEOUT_MAX/3600))h (Enter = no timeout)" $TIMEOUT_MIN $TIMEOUT_MAX
+    [ -n "$X" ] && kv "$JP.timeout_seconds" "=" "$X"
+    ask_dur X "  runtime warning: alert when a run takes longer than (e.g. 45m; Enter = none)" 60 $TIMEOUT_MAX
+    [ -n "$X" ] && kv "$JP.health" "=" "{\"rules\": [{\"metric\": \"RUN_DURATION_SECONDS\", \"op\": \"GREATER_THAN\", \"value\": $X}]}"
+    ask_int X "  max concurrent runs (Enter = keep)" 1 1000; [ -n "$X" ] && kv "$JP.max_concurrent_runs" "=" "$X"
+    pick single "  queue runs when the concurrency limit is reached?" "keep as in dev" "yes" "no"; [ "$PICKED" = 1 ] && kv "$JP.queue" "=" '{"enabled": true}'; [ "$PICKED" = 2 ] && kv "$JP.queue" "=" '{"enabled": false}'
+    ask X "  budget policy id (Enter = none)" ""; [ -n "$X" ] && kv "$JP.budget_policy_id" "=" "$(J "$X")"
+    # compute
+    NCL=$(echo "$JINFO" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["clusters"]))')
+    if [ "$NCL" = 0 ]; then
+      pick single "  serverless performance" "keep default" "STANDARD (cost optimised)" "PERFORMANCE_OPTIMIZED"
+      [ "$PICKED" = 1 ] && kv "$JP.performance_target" "=" '"STANDARD"'; [ "$PICKED" = 2 ] && kv "$JP.performance_target" "=" '"PERFORMANCE_OPTIMIZED"'
+      for ek in $(echo "$JINFO" | python3 -c 'import json,sys;[print(e) for e in json.load(sys.stdin)["environments"] if e]'); do
+        if confirm "  Override serverless libraries for environment '$ek'?" n; then ask X "    pip dependencies, comma-separated (e.g. pandas==2.2.2)" ""
+          [ -n "$X" ] && kv "$JP.environments" "+" "{\"environment_key\": $(J "$ek"), \"spec\": {\"client\": \"2\", \"dependencies\": $(JL "$X")}}"; fi
+      done
     else
-      for ck in $(echo "$CL" | python3 -c "import json,sys;[print(c['key']) for c in json.load(sys.stdin)]"); do
-        cur=$(echo "$CL" | python3 -c "import json,sys;c=[c for c in json.load(sys.stdin) if c['key']=='$ck'][0];print(c['node'],c['workers'])")
-        ask X "  cluster '$ck' node type (now: ${cur% *})" "${cur% *}"; echo "job.$k.cluster.$ck.node=$X" >>"$KV"
-        ask X "  cluster '$ck' workers (now: ${cur#* })" "${cur#* }"; echo "job.$k.cluster.$ck.workers=$X" >>"$KV"
+      for ck in $(echo "$JINFO" | python3 -c 'import json,sys;[print(c["key"]) for c in json.load(sys.stdin)["clusters"]]'); do
+        cur=$(echo "$JINFO" | python3 -c "import json,sys;c=[c for c in json.load(sys.stdin)['clusters'] if c['key']=='$ck'][0];print(c['node'] or '-', c['workers'] if c['workers']!='' else c['autoscale'])")
+        printf "  ${B}cluster '%s'${R} ${D}(now: %s)${R}\n" "$ck" "$cur"
+        NC="{}"
+        ask X "    node type (Enter = keep)" ""; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["node_type_id"]=sys.argv[2];print(json.dumps(d))' "$NC" "$X")
+        pick single "    size" "keep" "fixed number of workers" "autoscale (min - max)"
+        if [ "$PICKED" = 1 ]; then ask_int X "    workers" 0 1000; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["num_workers"]=int(sys.argv[2]);d.pop("autoscale",None);print(json.dumps(d))' "$NC" "$X"); fi
+        if [ "$PICKED" = 2 ]; then ask_int MN "    min workers" 0 1000; ask_int MX "    max workers" 1 1000
+          [ -n "$MN" ] && [ -n "$MX" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["autoscale"]={"min_workers":int(sys.argv[2]),"max_workers":int(sys.argv[3])};print(json.dumps(d))' "$NC" "$MN" "$MX"); fi
+        ask X "    Databricks Runtime (spark_version, Enter = keep)" ""; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["spark_version"]=sys.argv[2];print(json.dumps(d))' "$NC" "$X")
+        ask X "    cluster policy id (Enter = keep)" ""; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["policy_id"]=sys.argv[2];print(json.dumps(d))' "$NC" "$X")
+        ask X "    custom cluster tags k=v,k=v (Enter = none)" ""; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["custom_tags"]=json.loads(sys.argv[2]);print(json.dumps(d))' "$NC" "$(JO "$X")")
+        ask X "    spark conf k=v,k=v (Enter = none)" ""; [ -n "$X" ] && NC=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["spark_conf"]=json.loads(sys.argv[2]);print(json.dumps(d))' "$NC" "$(JO "$X")")
+        [ "$NC" != "{}" ] && kv "$JP.job_clusters" "+" "{\"job_cluster_key\": $(J "$ck"), \"new_cluster\": $NC}"
       done
     fi
+    # task-level
+    if confirm "  Task-level settings (retries, task timeouts)?" n; then
+      TK=(); while IFS= read -r t; do TK+=("$t"); done < <(echo "$JINFO" | python3 -c 'import json,sys;[print(t) for t in json.load(sys.stdin)["tasks"]]')
+      pick multi "    Tasks" "${TK[@]}"
+      for ti in $PICKED; do t="${TK[$ti]}"; TJ="{\"task_key\": $(J "$t")}"; printf "    ${B}%s${R}\n" "$t"
+        ask_int X "      max retries (Enter = keep)" 0 100; [ -n "$X" ] && TJ=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["max_retries"]=int(sys.argv[2]);print(json.dumps(d))' "$TJ" "$X")
+        ask_dur X "      wait between retries, e.g. 1m (Enter = keep)" 1 86400; [ -n "$X" ] && TJ=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["min_retry_interval_millis"]=int(sys.argv[2])*1000;print(json.dumps(d))' "$TJ" "$X")
+        confirm "      retry when the task times out?" n && TJ=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["retry_on_timeout"]=True;print(json.dumps(d))' "$TJ")
+        ask_dur X "      task timeout, e.g. 30m (Enter = keep)" 60 $TIMEOUT_MAX; [ -n "$X" ] && TJ=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d["timeout_seconds"]=int(sys.argv[2]);print(json.dumps(d))' "$TJ" "$X")
+        [ "$TJ" != "{\"task_key\": $(J "$t")}" ] && kv "$JP.tasks" "+" "$TJ"
+      done; fi
+    if confirm "  Access for this job only (users / groups / service principals)?" n; then
+      add_principals "$JP.permissions" CAN_VIEW CAN_MANAGE_RUN CAN_MANAGE IS_OWNER; fi
   done
 fi
-python3 - "$KV" "$BDIR" "$HELPER" <<'EOF' >>"$LOG" 2>&1 || die "could not write targets/prod.yml"
-import json,sys,subprocess
-kv,bdir,helper=sys.argv[1:4]; a={"bundle_dir":bdir,"tags":{},"variables":{},"jobs":{}}
-for line in open(kv):
-    line=line.rstrip("\n");
-    if "=" not in line: continue
-    k,v=line.split("=",1); parts=k.split(".")
-    if parts[0]=="tag": a["tags"][".".join(parts[1:])]=v
-    elif parts[0]=="var": a["variables"][".".join(parts[1:])]=v
-    elif parts[0]=="job":
-        j=a["jobs"].setdefault(parts[1],{})
-        if parts[2]=="cluster":
-            cl=j.setdefault("_cl",{}).setdefault(parts[3],{})
-            cl["node_type_id" if parts[4]=="node" else "num_workers"]=int(v) if parts[4]=="workers" and v.isdigit() else v
-        else: j[parts[2]]=v
-    else: a[k]=v
-for j in a["jobs"].values():
-    if "_cl" in j: j["clusters"]=[{"job_cluster_key":ck,"new_cluster":nc} for ck,nc in j.pop("_cl").items()]
-subprocess.run(["python3",helper,"write_prod",json.dumps(a)],check=True)
-EOF
+
+# ---- G. per Genie space ----
+if [ ${#GENIE_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
+  printf "\n  ${B}G. Per-Genie prod settings${R}\n"
+  pick multi "Genie spaces to customise for prod" "${GENIE_KEYS[@]}"
+  for i in $PICKED; do g="${GENIE_KEYS[$i]}"; GP="genie.$g"; printf "\n  ${C}${B}── %s ──${R}\n" "$g"
+    ask X "  prod title (Enter = keep)" ""; [ -n "$X" ] && kv "$GP.title" "=" "$(J "$X")"
+    ask X "  description (Enter = keep)" ""; [ -n "$X" ] && kv "$GP.description" "=" "$(J "$X")"
+    ask X "  workspace folder for the space (parent_path, Enter = keep)" ""; [ -n "$X" ] && kv "$GP.parent_path" "=" "$(J "$X")"
+    if confirm "  Who can use / edit this Genie space?" n; then add_principals "$GP.permissions" CAN_VIEW CAN_RUN CAN_EDIT CAN_MANAGE; fi
+  done
+fi
+py write_prod_kv "{\"bundle_dir\":\"$BDIR\",\"kv_file\":\"$KV\"}" >>"$LOG" 2>&1 || die "could not write targets/prod.yml"
 ok "targets/prod.yml written"
 fi
 
