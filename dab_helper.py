@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Helper for dab-builder.sh: edits bundle YAML files. Called as: dab_helper.py <command> <json-args>"""
+import json, os, re, subprocess, sys, shutil
+import yaml
+
+class Dumper(yaml.SafeDumper):
+    pass
+Dumper.add_representer(str, lambda d, s: d.represent_scalar("tag:yaml.org,2002:str", s, style='"' if s.startswith("${") or s.startswith("{{") else None))
+
+def dump(obj, path, header=""):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        if header: f.write(header if header.endswith("\n") else header + "\n")
+        yaml.dump(obj, f, Dumper=Dumper, sort_keys=False, width=200, allow_unicode=True)
+
+def load(path):
+    with open(path) as f: return yaml.safe_load(f) or {}
+
+def cli(profile, *args):
+    r = subprocess.run(["databricks", *args, "-p", profile, "-o", "json"], capture_output=True, text=True)
+    if r.returncode: raise RuntimeError(f"databricks {' '.join(args[:3])}: {r.stderr.strip()[:300]}")
+    return json.loads(r.stdout) if r.stdout.strip() else {}
+
+def walk_tasks(tasks):
+    """yield every task incl. tasks nested in for_each_task"""
+    for t in tasks or []:
+        yield t
+        inner = (t.get("for_each_task") or {}).get("task")
+        if inner: yield from walk_tasks([inner])
+
+# ---------------------------------------------------------------- commands
+def init_bundle(a):
+    """create databricks.yml for a new bundle (or make sure includes/targets exist in an existing one)"""
+    p = os.path.join(a["bundle_dir"], "databricks.yml")
+    cfg = load(p) if os.path.exists(p) else {}
+    cfg.setdefault("bundle", {"name": a["bundle_name"]})
+    inc = cfg.setdefault("include", [])
+    for i in ["resources/*.yml", "targets/*.yml"]:
+        if i not in inc: inc.append(i)
+    tg = cfg.setdefault("targets", {})
+    dev = tg.setdefault("dev", {})
+    dev.setdefault("default", True)
+    dev.pop("mode", None)                                   # update existing dev assets in place, no [dev user] copies
+    dev.setdefault("workspace", {})["host"] = a["dev_host"]
+    if "prod" in tg and not a.get("keep_inline_prod"):     # prod lives in targets/prod.yml
+        tg.pop("prod")
+    dump(cfg, p, "# Declarative Automation Bundle - generated/updated by dab-builder\n"
+                 "# dev values live here; prod values live in targets/prod.yml\n")
+    print(p)
+
+def fix_jobs(a):
+    """download every notebook the jobs use into src/ and make all notebook paths relative"""
+    bdir, prof = a["bundle_dir"], a["profile"]
+    jobs = a["jobs"]                                         # {key: job_id}
+    settings = {k: cli(prof, "jobs", "get", str(v))["settings"] for k, v in jobs.items()}
+    paths = set()
+    for s in settings.values():
+        for t in walk_tasks(s.get("tasks")):
+            nb = (t.get("notebook_task") or {}).get("notebook_path")
+            if nb and nb.startswith("/"): paths.add(nb)
+    if not paths:
+        print("no workspace notebooks referenced"); return
+    norm = lambda p: p if p.startswith("/Workspace/") else "/Workspace" + p
+    EXT = {"PYTHON": ".py", "SQL": ".sql", "SCALA": ".scala", "R": ".r"}
+    dirs = sorted({os.path.dirname(norm(p)) for p in paths})
+    root = os.path.commonpath(dirs)                        # common folder of the notebooks actually used
+    src = os.path.join(bdir, "src")
+    exported = {}
+    def export(ws_path, obj_type, lang):
+        rel = os.path.relpath(ws_path, root)
+        local = os.path.join(src, rel) + (EXT.get(lang, "") if obj_type == "NOTEBOOK" and not os.path.splitext(rel)[1] else "")
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        r = subprocess.run(["databricks", "workspace", "export", ws_path, "--format", "SOURCE" if obj_type == "NOTEBOOK" else "AUTO",
+                            "--file", local, "-p", prof], capture_output=True, text=True)
+        if r.returncode: raise RuntimeError(f"export {ws_path}: {r.stderr[:200]}")
+        exported[ws_path] = local
+    for p in sorted(paths):                               # 1) the notebooks the jobs run
+        st = cli(prof, "workspace", "get-status", norm(p))
+        export(norm(p), st.get("object_type", "NOTEBOOK"), st.get("language", "PYTHON"))
+    for d in dirs:                                        # 2) everything next to them: notebooks run via dbutils.notebook.run / %run,
+        for o in cli(prof, "workspace", "list", d) or []: #    and python modules they import (same folder, not subfolders)
+            if o["path"] in exported: continue
+            if o.get("object_type") == "NOTEBOOK": export(o["path"], "NOTEBOOK", o.get("language", "PYTHON"))
+            elif o.get("object_type") == "FILE" and o["path"].endswith(".py"): export(o["path"], "FILE", None)
+    def local_file(abs_path): return exported[norm(abs_path)]
+    resdir = os.path.join(bdir, "resources")
+    for key, s in settings.items():
+        f = os.path.join(resdir, f"{key}.job.yml")
+        doc = load(f); job = doc["resources"]["jobs"][key]
+        api = {t["task_key"]: t for t in walk_tasks(s.get("tasks"))}
+        for t in walk_tasks(job.get("tasks")):
+            nbt = t.get("notebook_task")
+            src_t = api.get(t["task_key"], {}).get("notebook_task", {})
+            if nbt and src_t.get("notebook_path", "").startswith("/"):
+                nbt["notebook_path"] = os.path.relpath(local_file(src_t["notebook_path"]), resdir)
+                nbt["source"] = "WORKSPACE"
+        dump(doc, f, f"# Generated from existing job id {jobs[key]} by dab-builder (databricks bundle generate job)\n")
+    print(json.dumps({"exported_root": root, "files": len(exported)}))
+
+def list_params(a):
+    """unique job parameters with non-empty defaults across the selected jobs"""
+    out = {}
+    for key in a["keys"]:
+        job = load(os.path.join(a["bundle_dir"], "resources", f"{key}.job.yml"))["resources"]["jobs"][key]
+        for p in job.get("parameters") or []:
+            d = str(p.get("default", ""))
+            if d and not d.startswith("${"): out.setdefault(p["name"], d)
+    print(json.dumps(out))
+
+def variablize(a):
+    """replace selected job parameter defaults with ${var.x}; declare variables + dev values"""
+    bdir, sel = a["bundle_dir"], a["params"]               # {param_name: dev_value}
+    for key in a["keys"]:
+        f = os.path.join(bdir, "resources", f"{key}.job.yml"); doc = load(f)
+        job = doc["resources"]["jobs"][key]
+        for p in job.get("parameters") or []:
+            if p["name"] in sel: p["default"] = "${var.%s}" % p["name"]
+        dump(doc, f, f"# Generated by dab-builder; parameters mapped to bundle variables\n")
+    p = os.path.join(bdir, "databricks.yml"); cfg = load(p)
+    vars_ = cfg.setdefault("variables", {})
+    for name in sel: vars_.setdefault(name, {"description": f"job parameter '{name}' (per environment)"})
+    dev = cfg["targets"]["dev"].setdefault("variables", {})
+    for name, val in sel.items(): dev[name] = val
+    dump(cfg, p, "# Declarative Automation Bundle - generated/updated by dab-builder\n# dev values live here; prod values live in targets/prod.yml\n")
+
+def genie_inline(a):
+    """make generated Genie spaces environment-aware: catalog names -> ${var.<x>_catalog}, warehouse -> ${var.genie_warehouse_id}"""
+    bdir, cmap = a["bundle_dir"], a["catalog_map"]         # {dev_catalog: prod_catalog}
+    resdir = os.path.join(bdir, "resources")
+    for f in sorted(os.listdir(resdir)):
+        if not f.endswith(".yml"): continue
+        path = os.path.join(resdir, f); doc = load(path)
+        gs = (doc.get("resources") or {}).get("genie_spaces")
+        if not gs: continue
+        for key, g in gs.items():
+            ser = g.get("serialized_space")
+            if g.get("file_path"):
+                ser = open(os.path.join(resdir, g.pop("file_path"))).read()
+            text = ser if isinstance(ser, str) else json.dumps(ser)
+            for dev in cmap:
+                text = re.sub(rf"(?<![\w`]){re.escape(dev)}(?=\.)", "${var.%s_catalog}" % re.sub(r'\W', '_', dev), text)
+            g["serialized_space"] = json.loads(text)
+            g["warehouse_id"] = "${var.genie_warehouse_id}"
+        dump(doc, path, "# Genie space generated by dab-builder (databricks bundle generate genie-space), parameterized per environment\n")
+    p = os.path.join(bdir, "databricks.yml"); cfg = load(p)
+    v = cfg.setdefault("variables", {}); dev = cfg["targets"]["dev"].setdefault("variables", {})
+    v.setdefault("genie_warehouse_id", {"description": "SQL warehouse for Genie spaces"})
+    dev["genie_warehouse_id"] = a["dev_warehouse"]
+    for d in cmap:
+        n = re.sub(r'\W', '_', d) + "_catalog"
+        v.setdefault(n, {"description": f"catalog '{d}' per environment"}); dev[n] = d
+    dump(cfg, p, "# Declarative Automation Bundle - generated/updated by dab-builder\n# dev values live here; prod values live in targets/prod.yml\n")
+
+def write_prod(a):
+    """targets/prod.yml: host, mode, run_as, tags, variables and per-job overrides (schedule, alerts, timeout, compute)"""
+    t = {"mode": "production",
+         "workspace": {"host": a["host"], "root_path": "/Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}"}}
+    if a.get("run_as_sp"): t["run_as"] = {"service_principal_name": a["run_as_sp"]}
+    if a.get("variables"): t["variables"] = a["variables"]
+    if a.get("tags"): t["presets"] = {"tags": a["tags"]}
+    if a.get("owner"): t["permissions"] = [{"user_name": a["owner"], "level": "CAN_MANAGE"}]
+    jobs = {}
+    for key, o in (a.get("jobs") or {}).items():
+        j = {}
+        if o.get("cron"): j["schedule"] = {"quartz_cron_expression": o["cron"], "timezone_id": o.get("tz", "UTC"), "pause_status": o.get("pause", "UNPAUSED")}
+        if o.get("email"): j["email_notifications"] = {"on_failure": [o["email"]]}
+        if o.get("timeout"): j["timeout_seconds"] = int(o["timeout"])
+        if o.get("max_concurrent_runs"): j["max_concurrent_runs"] = int(o["max_concurrent_runs"])
+        if o.get("performance_target"): j["performance_target"] = o["performance_target"]
+        if o.get("clusters"): j["job_clusters"] = o["clusters"]
+        if j: jobs[key] = j
+    if jobs: t["resources"] = {"jobs": jobs}
+    path = os.path.join(a["bundle_dir"], "targets", "prod.yml")
+    existing = load(path).get("targets", {}).get("prod", {}) if os.path.exists(path) else {}
+    def merge(x, y):
+        for k, v in y.items(): x[k] = merge(x.get(k, {}), v) if isinstance(v, dict) and isinstance(x.get(k), dict) else v
+        return x
+    dump({"targets": {"prod": merge(existing, t)}}, path,
+         "# PROD settings - everything that differs from dev. Generated/updated by dab-builder.\n"
+         "# Edit freely: schedules, tags, compute, alerts, variables.\n")
+    print(path)
+
+def job_clusters(a):
+    """job clusters defined on a job (to offer prod sizing)"""
+    job = load(os.path.join(a["bundle_dir"], "resources", f"{a['key']}.job.yml"))["resources"]["jobs"][a["key"]]
+    print(json.dumps([{"key": c["job_cluster_key"], "node": c.get("new_cluster", {}).get("node_type_id", ""),
+                       "workers": c.get("new_cluster", {}).get("num_workers", c.get("new_cluster", {}).get("autoscale", {}))} for c in job.get("job_clusters") or []]))
+
+def pipeline(a):
+    wd = a["working_dir"]
+    env = "{ DATABRICKS_CLIENT_ID: $(DATABRICKS_CLIENT_ID), DATABRICKS_CLIENT_SECRET: $(DATABRICKS_CLIENT_SECRET), DATABRICKS_AUTH_TYPE: oauth-m2m }"
+    y = f"""# Generated by dab-builder: validate on PR, approval + deploy to prod on merge
+trigger: {{ branches: {{ include: [{a['branch']}] }} }}
+pr: {{ branches: {{ include: [{a['branch']}] }} }}
+pool: {{ vmImage: ubuntu-latest }}
+variables: [ {{ group: {a['vgroup']} }} ]     # DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET of the prod service principal
+stages:
+  - stage: Validate
+    jobs:
+      - job: validate
+        steps:
+          - script: curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+            displayName: Install Databricks CLI
+          - script: databricks bundle validate -t prod
+            workingDirectory: {wd}
+            env: {env}
+  - stage: Deploy_Prod
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/{a['branch']}'))
+    jobs:
+      - deployment: deploy
+        environment: {a['environment']}     # add an Approval check on this environment
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh
+                  displayName: Install Databricks CLI
+                - script: databricks bundle deploy -t prod --auto-approve && databricks bundle summary -t prod
+                  workingDirectory: {wd}
+                  env: {env}
+"""
+    open(a["path"], "w").write(y); print(a["path"])
+
+if __name__ == "__main__":
+    cmd, args = sys.argv[1], json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+    globals()[cmd](args)
