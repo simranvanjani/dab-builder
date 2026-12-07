@@ -371,8 +371,8 @@ if [ ${#JOB_KEYS[@]} -gt 0 ] && [ $YES -eq 0 ]; then
   for i in $PICKED; do k="${JOB_KEYS[$i]}"; printf "\n  ${B}%s${R}\n" "$k"
     # schedule - always UTC (no timezone choice); people convert their local time into the cron
     while :; do
-      ask X "  cron in UTC (Quartz: sec min hour day month weekday, e.g. 0 30 20 * * ? = 20:30 UTC daily; Enter = no schedule)" ""
-      X="$(echo "$X" | sed 's/^ *//;s/ *$//')"; [ -z "$X" ] && break
+      ask X "  cron in UTC (Quartz: sec min hour day month weekday; example = 02:00 UTC daily; type none for no schedule)" "0 0 2 * * ?"
+      X="$(echo "$X" | sed 's/^ *//;s/ *$//')"; case "$X" in ""|none|NONE|None|-) info "no schedule"; break;; esac
       nf=$(echo "$X" | awk '{print NF}')
       if ! echo "$X" | grep -qE '^[0-9A-Za-z*?/,#-]+( +[0-9A-Za-z*?/,#-]+){5,6}$'; then
         fail "invalid cron: only digits, letters, * ? / , - # and spaces; 6 or 7 fields (got $nf)"; continue; fi
